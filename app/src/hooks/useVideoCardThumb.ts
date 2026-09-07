@@ -6,39 +6,46 @@ import type { TelegramFile } from '../types';
 import { getStreamInfo } from './useDropStreamUpload';
 
 /**
- * Video grid-card thumbnail hook (video_thumb spec §2.5, Phase 2).
- *
- * Static thumbnail generation for video FileCards. Phase 3 adds hover-scrub
- * on top of this module's queue/pool infrastructure.
+ * Video grid-card thumbnail hook (video_thumb spec §2.5, Phase 2 + P2-review
+ * fixes). Static thumbnail generation for video FileCards; Phase 3 adds
+ * hover-scrub on top of this module's queue/pool infrastructure.
  *
  * Keying invariant (spec frontend-P0): EVERY cache/queue/dedupe key is the
  * composite `{folderKey}:{messageId}` — Telegram message ids are unique per
- * peer only, so bare ids cross-contaminate folders/chats that share a
- * numeric id. folderKey derives from the FILE's own source peer
+ * peer only. folderKey derives from the FILE's own source peer
  * (`file.folder_id ?? activeFolderId ?? 'home'`), never the view context
  * alone (global search merges peers under one activeFolderId).
  *
- * Concurrency (spec edge-P1): ONE unified pool of ≤2 /thumb consumers
- * app-wide. When playback starts (`setPlaybackBusy(true)` from Dashboard),
- * in-flight tier-C fetches are AbortController-cancelled — not merely
- * dequeued — so thumbnail ffmpeg consumers never compete with the player's
- * cold-start bootstrap for the 300ms-throttled Telegram pipe.
+ * Concurrency (spec edge-P1): ONE unified pool of ≤2 consumers app-wide.
+ * Playback start (`setPlaybackBusy(true)` from Dashboard) aborts in-flight
+ * tier-C fetches; those jobs REQUEUE (never session-marked) and the
+ * idle transition re-dispatches them.
+ *
+ * Tier-C outcomes (P2-review): fetchTierC classifies every result —
+ * 'ok' | 'busy' (playback abort → requeue at 0ms) | 'defer' (pacing gate or
+ * drained budget → requeue at dueAt) | 'retryable' (503/429/network →
+ * requeue with capped backoff) | 'failed' (timeout/definitive HTTP error →
+ * session mark). 'none' is reserved for vault denial.
  *
  * Generation is fire-and-forget into a deduped module queue (StrictMode
- * double-mount = one queued generation per key); only scrub fetches (Phase 3)
- * will carry AbortControllers.
+ * double-mount = one generation per key); only scrub fetches (Phase 3)
+ * will carry per-card AbortControllers.
  */
 
 // ─── Tunables (spec §0) ──────────────────────────────────────────────────
 
-/** Unified pool cap: max concurrent /thumb (tier-C) consumers app-wide. */
+/** Unified pool cap: max concurrent generation consumers app-wide. */
 export const THUMB_POOL_MAX_CONCURRENT = 2;
-/** Min ms between tier-C fetch initiations (matches backend 300ms GetFile floor). */
+/** Min ms between tier-C fetch dispatches (backend 300ms GetFile floor). */
 export const THUMB_FETCH_MIN_INTERVAL_MS = 300;
-/** Pause after a tier-C completion before the next dispatch (spec edge-P1 pacing). */
+/** Pause after a tier-C COMPLETION before the next dispatch (spec edge-P1). */
 export const THUMB_TIER_C_PACING_MS = 1500;
 /** Rolling tier-C byte budget per minute (spec edge-P1). */
 export const THUMB_TIER_C_BUDGET_BYTES_PER_MIN = 30 * 1024 * 1024;
+/** Backoff for retryable tier-C failures (503/429/network). */
+export const TIER_C_RETRY_DELAY_MS = 30_000;
+/** Max retryable attempts per key before the session-failed mark. */
+export const TIER_C_MAX_RETRIES = 5;
 /** Memory LRU capacity (entries). */
 const THUMB_MEM_LRU_CAP = 200;
 
@@ -85,10 +92,15 @@ export type ThumbStatus = 'idle' | 'generating' | 'ready' | 'failed' | 'none';
 
 /** dataUrl LRU keyed by composite thumbKey. */
 const thumbMemCache = new Map<string, string>();
-/** Session cache of keys that resolved source:"none" (skip re-probing). */
+/** Session cache of keys denied by the vault (skip re-probing). */
 const noneKeys = new Set<string>();
-/** Session cache of keys whose static generation failed. */
+/** Session cache of keys whose static generation definitively failed. */
 const failedKeys = new Set<string>();
+/** Keys whose next generation must SKIP tier-B and go straight to tier-C
+ * (corrupt-JPEG retry: the disk copy is suspect, spec edge 5). */
+const forceTierC = new Set<string>();
+/** Retryable-failure attempt counts (503/429/network), capped. */
+const retryCounts = new Map<string, number>();
 
 /** Playback-busy signal, flipped by Dashboard (spec frontend-P1). */
 let playbackBusy = false;
@@ -101,7 +113,8 @@ export function setPlaybackBusy(busy: boolean): void {
     playbackBusy = busy;
     if (busy) {
         // Cancel in-flight tier-C fetches immediately — the player's
-        // cold-start needs the whole 300ms-throttled pipe.
+        // cold-start needs the whole 300ms-throttled pipe. Aborted jobs
+        // return 'busy' and requeue; they are never session-marked.
         for (const abort of inflightTierC) abort();
         inflightTierC.clear();
     } else if (was) {
@@ -128,6 +141,10 @@ let genActive = 0;
  * alone misses these, so a remount while in-flight would double-generate
  * (exactly the StrictMode double-mount case the spec forbids). */
 const inflightGenKeys = new Set<string>();
+/** Deferred re-runs: key → { run, timer, dueAt }. Pacing/budget/busy/retryable
+ * all land here instead of sleeping inside a pool slot (P2-review: a sleeping
+ * job starved tier-B generation and let same-ms dispatches collide). */
+const pendingRequeues = new Map<string, { run: () => Promise<void>; timer: ReturnType<typeof setTimeout>; dueAt: number }>();
 /** Rolling tier-C byte spend for the last 60s: [timestampMs, bytes]. */
 const tierCSpend: Array<[number, number]> = [];
 let lastTierCDispatch = 0;
@@ -145,19 +162,50 @@ function tierCBudgetRemaining(now: number): number {
     return Math.max(0, THUMB_TIER_C_BUDGET_BYTES_PER_MIN - spent);
 }
 
+/** Next instant a tier-C fetch may dispatch (dispatch floor + completion gap). */
+function tierCGateOpenAt(): number {
+    return Math.max(
+        lastTierCDispatch + THUMB_FETCH_MIN_INTERVAL_MS,
+        lastTierCCompletion + THUMB_TIER_C_PACING_MS,
+    );
+}
+
+/** Re-run a job later WITHOUT holding a pool slot. Skips if the key
+ * resolved meanwhile (another path generated it). */
+function scheduleRequeue(key: string, delayMs: number, run: () => Promise<void>): void {
+    const existing = pendingRequeues.get(key);
+    if (existing) clearTimeout(existing.timer);
+    const dueAt = Date.now() + Math.max(0, delayMs);
+    const timer = setTimeout(() => {
+        pendingRequeues.delete(key);
+        // Resolved by someone else while we waited — nothing to do. If a
+        // generation for this key is in flight, enqueueGeneration's dedupe
+        // drops us — also correct (that job is generating this key).
+        if (thumbMemCache.has(key) || noneKeys.has(key) || failedKeys.has(key)) return;
+        enqueueGeneration(key, run);
+    }, Math.max(0, delayMs));
+    pendingRequeues.set(key, { run, timer, dueAt });
+}
+
 /** Test seam: reset all module state between tests. */
 export function __resetThumbModuleForTests(): void {
     thumbMemCache.clear();
     noneKeys.clear();
     failedKeys.clear();
+    forceTierC.clear();
+    retryCounts.clear();
     genQueue.length = 0;
     genActive = 0;
     inflightGenKeys.clear();
+    for (const { timer } of pendingRequeues.values()) clearTimeout(timer);
+    pendingRequeues.clear();
     tierCSpend.length = 0;
     lastTierCDispatch = 0;
     lastTierCCompletion = 0;
     playbackBusy = false;
     inflightTierC.clear();
+    for (const set of retryTriggers.values()) set.clear();
+    retryTriggers.clear();
 }
 
 function pumpQueue(): void {
@@ -192,7 +240,14 @@ function enqueueGeneration(key: string, run: () => Promise<void>): boolean {
     return true;
 }
 
-// ─── Tier-C (/thumb HTTP) with pacing + budget ────────────────────────────
+// ─── Tier-C (/thumb HTTP) with outcome classification ────────────────────
+
+export type TierCOutcome =
+    | { kind: 'ok'; dataUrl: string }
+    | { kind: 'busy' }       // playback abort/skip → requeue at once (slot-free)
+    | { kind: 'defer'; dueAt: number } // pacing gate / drained budget → requeue at dueAt
+    | { kind: 'retryable' }  // 503/429/network → capped-backoff requeue
+    | { kind: 'failed' };    // 15s timeout / definitive HTTP error
 
 interface TierCContext {
     folderId: number | null;
@@ -231,25 +286,30 @@ export function __seedTierCSpendForTests(bytes: number): void {
     tierCSpend.push([Date.now(), bytes]);
 }
 
-async function fetchTierC(ctx: TierCContext): Promise<string | null> {
-    const now = Date.now();
-    // Pacing: ≥300ms between dispatches, ≥1.5s after the last tier-C completion.
-    const waitFor = Math.max(
-        lastTierCDispatch + THUMB_FETCH_MIN_INTERVAL_MS - now,
-        lastTierCCompletion + THUMB_TIER_C_PACING_MS - now,
-    );
-    if (waitFor > 0) await new Promise((r) => setTimeout(r, waitFor));
-    if (playbackBusy) return null; // re-check after the sleep
+/** Test seam: clear the pacing gates (fresh-session dispatch). */
+export function __clearTierCGatesForTests(): void {
+    lastTierCDispatch = 0;
+    lastTierCCompletion = 0;
+}
 
-    // Budget gate (spec §2.5): over the 30MB/min rolling window → skip this
-    // tier-C fetch entirely. The card settles to none/failed for now; the
-    // spend window drains within 60s and later cards retry fresh.
-    if (tierCBudgetRemaining(Date.now()) <= 0) return null;
-
+async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
+    if (playbackBusy) return { kind: 'busy' };
+    // Budget gate (spec §2.5): over the 30MB/min rolling window → defer
+    // until the window drains (≤60s). NOT a failure — the card stays
+    // 'generating' and the requeued job retries fresh.
+    if (tierCBudgetRemaining(Date.now()) <= 0) {
+        return { kind: 'defer', dueAt: Date.now() + 60_000 };
+    }
     const enabled = await tierCEnabled();
-    if (!enabled) return null;
-
+    if (!enabled) return { kind: 'failed' };
     const info = await getStreamInfo();
+
+    // Pacing gate: checked BEFORE the sync dispatch span so a deferred job
+    // releases its pool slot instead of sleeping inside it (P2-review).
+    const gateAt = tierCGateOpenAt();
+    if (gateAt > Date.now()) return { kind: 'defer', dueAt: gateAt };
+    if (playbackBusy) return { kind: 'busy' };
+
     const folderParam = ctx.folderId != null ? String(ctx.folderId) : 'home';
     const t = staticThumbTime(ctx.duration);
     const dur = ctx.duration && Number.isFinite(ctx.duration) && ctx.duration > 0
@@ -261,15 +321,37 @@ async function fetchTierC(ctx: TierCContext): Promise<string | null> {
     const aborter = () => controller.abort();
     inflightTierC.add(aborter);
     const timeout = setTimeout(() => controller.abort(), 15_000);
+    // Sync span — busy recheck + dispatch stamp + fetch initiation, no
+    // awaits: two slots can never pass the gate in the same tick (the
+    // busy-flip race window and the same-ms dispatch collision both close).
+    if (playbackBusy) {
+        inflightTierC.delete(aborter);
+        clearTimeout(timeout);
+        return { kind: 'busy' };
+    }
     lastTierCDispatch = Date.now();
+    let outcome: TierCOutcome | null = null;
     try {
         const resp = await fetch(url, { signal: controller.signal });
-        if (!resp.ok) return null;
+        if (resp.status === 503 || resp.status === 429) {
+            // Retryable: server busy (per-message 429) or client offline —
+            // reconnect/backoff requeues; never a session mark (spec edges
+            // 2 & 19).
+            outcome = { kind: 'retryable' };
+            return outcome;
+        }
+        if (!resp.ok) {
+            // 502 (no frame) / 504 (timeout) / 400 (zero-size) / others —
+            // definitive for this session (spec edge 4 catch-all).
+            outcome = { kind: 'failed' };
+            return outcome;
+        }
         const blob = await resp.blob();
-        const bytes = blob.size;
-        if (bytes === 0) return null;
-        // Budget accounting BEFORE the response-size check.
-        tierCSpend.push([Date.now(), bytes]);
+        if (blob.size === 0) {
+            outcome = { kind: 'failed' };
+            return outcome;
+        }
+        tierCSpend.push([Date.now(), blob.size]);
         const dataUrl = await new Promise<string>((resolve, reject) => {
             const fr = new FileReader();
             fr.onload = () => resolve(fr.result as string);
@@ -287,14 +369,42 @@ async function fetchTierC(ctx: TierCContext): Promise<string | null> {
         } catch {
             // Persistence is best-effort; the display dataUrl still works.
         }
-        return dataUrl;
+        outcome = { kind: 'ok', dataUrl };
+        return outcome;
     } catch {
-        return null;
+        if (controller.signal.aborted && playbackBusy) {
+            // Aborted by the playback sweep — not a failure of the file.
+            outcome = { kind: 'busy' };
+            return outcome;
+        }
+        if (controller.signal.aborted) {
+            // 15s timeout (spec edge 3: static-failed).
+            outcome = { kind: 'failed' };
+            return outcome;
+        }
+        // Network-level error (server unreachable mid-session) — retryable.
+        outcome = { kind: 'retryable' };
+        return outcome;
     } finally {
-        clearTimeout(timeout);
         inflightTierC.delete(aborter);
-        lastTierCCompletion = Date.now();
+        clearTimeout(timeout);
+        // Pacing gap applies after real completions only — a busy-abort
+        // never completed, so the resumed job isn't punished with +1.5s.
+        if (outcome?.kind !== 'busy') {
+            lastTierCCompletion = Date.now();
+        }
     }
+}
+
+/** Test seam: drive the real fetchTierC directly (outcome classification). */
+export function __fetchTierCForTests(ctx: TierCContext): Promise<TierCOutcome> {
+    return fetchTierC(ctx);
+}
+
+/** Test seam: keys currently scheduled for a deferred re-run (assert
+ * defer/busy/retryable outcomes requeue instead of session-marking). */
+export function __pendingRequeueKeysForTests(): string[] {
+    return [...pendingRequeues.keys()];
 }
 
 // ─── documents-changed invalidation (ONE listener, uploads-only) ─────────
@@ -304,7 +414,7 @@ let docListenerAttached = false;
 /**
  * Attach the single documents-changed listener for the webview lifetime
  * (useSplitUpload one-listener precedent). Uploads only — deletes emit no
-    event and stale entries are harmless (ids never reused, cards unmount).
+ * event and stale entries are harmless (ids never reused, cards unmount).
  */
 export function ensureDocListener(): void {
     if (docListenerAttached) return;
@@ -353,6 +463,52 @@ export function evictThumbKey(folderId: number | null | undefined, messageId: nu
     noneKeys.delete(key);
 }
 
+// ─── Corrupt-JPEG in-place retry (spec edge 5: evict, one retry, tier-C) ─
+
+/** Per-key callbacks fired by retryThumbFromTierC to remounted hooks. */
+const retryTriggers = new Map<string, Set<() => void>>();
+
+function registerRetryTrigger(key: string, fn: () => void): () => void {
+    let set = retryTriggers.get(key);
+    if (!set) {
+        set = new Set();
+        retryTriggers.set(key, set);
+    }
+    set.add(fn);
+    return () => {
+        set!.delete(fn);
+        if (set!.size === 0) retryTriggers.delete(key);
+    };
+}
+
+/**
+ * In-place corrupt-JPEG retry (spec edge 5): evict every in-memory entry,
+ * force the next generation to SKIP tier-B (the disk copy is the suspect),
+ * and nudge any mounted hook for this key to regenerate now.
+ */
+export function retryThumbFromTierC(folderId: number | null | undefined, messageId: number): void {
+    const key = thumbKey(folderId, messageId);
+    // Loop cap (spec edge 5 says "one retry"): a persistently corrupt JPEG
+    // would otherwise regenerate forever (evict → error → retry → …).
+    const n = (retryCounts.get(`retry:${key}`) ?? 0) + 1;
+    if (n > 2) {
+        // Give up in place: mark failed so the icon branch renders and no
+        // further retries fire from this card instance.
+        retryCounts.delete(`retry:${key}`);
+        failedKeys.add(key);
+        const set = retryTriggers.get(key);
+        if (set) for (const fn of [...set]) fn();
+        return;
+    }
+    retryCounts.set(`retry:${key}`, n);
+    thumbMemCache.delete(key);
+    failedKeys.delete(key);
+    noneKeys.delete(key);
+    forceTierC.add(key);
+    const set = retryTriggers.get(key);
+    if (set) for (const fn of [...set]) fn();
+}
+
 // ─── LRU helpers ──────────────────────────────────────────────────────────
 
 function memCacheGet(key: string): string | undefined {
@@ -399,7 +555,11 @@ function publishSettle(key: string, state: VideoCardThumbState): void {
     const set = settleSubscribers.get(key);
     if (!set) return;
     for (const fn of set) fn(state);
-    settleSubscribers.delete(key);
+    // NOTE: the entry is deliberately NOT deleted — deferral outcomes
+    // (busy/defer/retryable) settle intermediate 'generating' states, so
+    // subscribers must stay attached until they unmount to receive the
+    // terminal settle. Entries exist only while ≥1 subscriber remains
+    // (unsubscribe deletes the last one out), bounded by mounted cards.
 }
 
 // ─── The hook ─────────────────────────────────────────────────────────────
@@ -422,12 +582,21 @@ export function useVideoCardThumb(
     const folderId = fileFolderId(file, activeFolderId);
     const key = thumbKey(folderId, file.id);
     const [state, setState] = useState<VideoCardThumbState>({ status: 'idle' });
+    // Bumped by retryThumbFromTierC so an errored card regenerates in place.
+    const [retryNonce, setRetryNonce] = useState(0);
+
+    // Retry trigger registration: alive whenever the card is mounted, so a
+    // corrupt-JPEG retry reaches this instance even from a failed state.
+    useEffect(() => {
+        if (!enabled) return;
+        return registerRetryTrigger(key, () => setRetryNonce((n) => n + 1));
+    }, [key, enabled]);
 
     useEffect(() => {
         if (!enabled) return;
         // Image files keep their existing cmd_get_thumbnail path.
         if (!isVideoFile(file.name)) return;
-        // Failure/none caches are session-scoped.
+        // Failure/vault caches are session-scoped.
         if (failedKeys.has(key) || noneKeys.has(key)) {
             setState({ status: failedKeys.has(key) ? 'failed' : 'none' });
             return;
@@ -439,86 +608,105 @@ export function useVideoCardThumb(
         }
         setState({ status: 'generating' });
         ensureDocListener();
-        // Subscribe BEFORE enqueueing: if the key is already in-flight, the
-        // dedupe-hit returns false and this instance receives the result via
-        // publishSettle when the running job settles.
-        const unsubscribe = subscribeSettle(key, (s) => setState(s));
-        const enqueued = enqueueGeneration(key, async () => {
-            // Local setState is replaced by publishSettle — every attached
-            // subscriber (including this instance) gets the result once.
-            const settle = (s: VideoCardThumbState) => {
-                publishSettle(key, s);
-            };
-            // Tier B: backend command (disk → stripped → network thumb).
-            try {
-                const result = await invoke<VideoThumbResult>('cmd_get_video_thumb', {
-                    messageId: file.id,
+
+        // The full generation attempt, re-runnable: deferrals (pacing,
+        // budget, playback, retryable 503/429) re-schedule THIS closure
+        // without holding a pool slot.
+        const attempt = async (): Promise<void> => {
+            const settle = (s: VideoCardThumbState) => publishSettle(key, s);
+
+            const runTierC = async (): Promise<void> => {
+                const outcome = await fetchTierC({
                     folderId,
+                    messageId: file.id,
+                    duration: file.duration,
                 });
-                if (result?.data_url) {
-                    memCacheSet(key, result.data_url);
-                    settle({ status: 'ready', dataUrl: result.data_url });
-                    return;
-                }
-                if (result?.source === 'none') {
-                    // thumb_available was optimistic (e.g. Empty variant) or
-                    // thumbs vanished — fall to tier C before caching "none".
-                    const tierC = await fetchTierC({
-                        folderId,
-                        messageId: file.id,
-                        duration: file.duration,
-                    });
-                    if (tierC) {
-                        memCacheSet(key, tierC);
-                        settle({ status: 'ready', dataUrl: tierC });
+                switch (outcome.kind) {
+                    case 'ok':
+                        memCacheSet(key, outcome.dataUrl);
+                        retryCounts.delete(key);
+                        forceTierC.delete(key);
+                        settle({ status: 'ready', dataUrl: outcome.dataUrl });
+                        return;
+                    case 'busy':
+                        // Playback abort — requeue; the queue is paused
+                        // while busy and the idle transition re-pumps.
+                        scheduleRequeue(key, 0, attempt);
+                        settle({ status: 'generating' });
+                        return;
+                    case 'defer':
+                        scheduleRequeue(key, outcome.dueAt - Date.now(), attempt);
+                        settle({ status: 'generating' });
+                        return;
+                    case 'retryable': {
+                        const n = (retryCounts.get(key) ?? 0) + 1;
+                        if (n > TIER_C_MAX_RETRIES) {
+                            retryCounts.delete(key);
+                            failedKeys.add(key);
+                            settle({ status: 'failed' });
+                            return;
+                        }
+                        retryCounts.set(key, n);
+                        scheduleRequeue(key, TIER_C_RETRY_DELAY_MS, attempt);
+                        settle({ status: 'generating' });
                         return;
                     }
+                    case 'failed':
+                        failedKeys.add(key);
+                        settle({ status: 'failed' });
+                        return;
+                }
+            };
+
+            try {
+                // thumb_available fast path (spec §2.1): the listing already
+                // told us there are no Telegram thumbs — probe tier-B's DISK
+                // cache only (a tier-C frame may live there); never spend a
+                // Telegram round-trip on a guaranteed-miss network tier.
+                // forceTierC (corrupt-JPEG retry) skips even the disk probe.
+                const skipTierB = forceTierC.has(key);
+                if (!skipTierB) {
+                    const result = await invoke<VideoThumbResult>('cmd_get_video_thumb', {
+                        messageId: file.id,
+                        folderId,
+                        diskOnly: file.thumb_available === false,
+                    });
+                    if (result?.data_url) {
+                        memCacheSet(key, result.data_url);
+                        retryCounts.delete(key);
+                        settle({ status: 'ready', dataUrl: result.data_url });
+                        return;
+                    }
+                    // source 'none' or null data_url: no Telegram thumb —
+                    // tier C decides the final state (timeout/502 → failed,
+                    // 503 → retryable; NEVER a bare 'none' mark, which
+                    // would poison per-kind retry logic — P2-review).
+                }
+                await runTierC();
+            } catch (e) {
+                const msg = String(e);
+                if (msg.includes('Vault locked')) {
+                    // Serving denied — not a failure of the file; skip
+                    // re-probing for the session.
                     noneKeys.add(key);
                     settle({ status: 'none' });
                     return;
                 }
-                // data_url null with another source — treat as none-tier-C.
-                const tierC = await fetchTierC({
-                    folderId,
-                    messageId: file.id,
-                    duration: file.duration,
-                });
-                if (tierC) {
-                    memCacheSet(key, tierC);
-                    settle({ status: 'ready', dataUrl: tierC });
-                    return;
-                }
-                failedKeys.add(key);
-                settle({ status: 'failed' });
-            } catch (e) {
-                const msg = String(e);
-                if (msg.includes('Vault locked')) {
-                    // Serving denied — not a failure of the file.
-                    settle({ status: 'none' });
-                    return;
-                }
-                // 503-style "client not connected" is retryable on
-                // reconnect; other errors fail for the session.
-                const tierC = await fetchTierC({
-                    folderId,
-                    messageId: file.id,
-                    duration: file.duration,
-                });
-                if (tierC) {
-                    memCacheSet(key, tierC);
-                    settle({ status: 'ready', dataUrl: tierC });
-                    return;
-                }
-                failedKeys.add(key);
-                settle({ status: 'failed' });
+                // Tier-B transport error (resolve/network) — classify via
+                // tier C rather than assuming failure.
+                await runTierC();
             }
-        });
+        };
+
+        // Subscribe BEFORE enqueueing: if the key is already in-flight, the
+        // dedupe-hit returns false and this instance receives the result via
+        // publishSettle when the running job settles.
+        const unsubscribe = subscribeSettle(key, (s) => setState(s));
+        const enqueued = enqueueGeneration(key, attempt);
         if (!enqueued) {
-            // Dedupe hit: the running job will publishSettle to us. But if
-            // it settled BETWEEN our subscribe and its publish (impossible —
-            // publish happens after subscribe for the FIRST enqueuer, and a
-            // settled job's key is no longer in-flight) we'd hang; safety
-            // net — check the memory cache one more time.
+            // Dedupe hit: the running job will publishSettle to us. Safety
+            // net — if it resolved between our cache check and now, the
+            // memory cache has it.
             const settled = memCacheGet(key);
             if (settled !== undefined) {
                 unsubscribe();
@@ -526,10 +714,8 @@ export function useVideoCardThumb(
             }
         }
         return unsubscribe;
-        // Generation is fire-and-forget: unmount only detaches the
-        // subscriber (the module queue completes + caches the result).
-        // StrictMode double-mount enqueues once (dedupe by key).
-    }, [key, enabled, file.id, file.name, file.duration, folderId]);
+        // retryNonce: regenerates in place after retryThumbFromTierC.
+    }, [key, enabled, retryNonce, file.id, file.name, file.duration, folderId]);
 
     return state;
 }

@@ -354,10 +354,17 @@ fn jpeg_data_url(bytes: &[u8]) -> String {
 /// Serve a video card thumbnail: disk cache → inline stripped bytes (via
 /// media_cache'd message) → network `PhotoSize` download (semaphore + rate
 /// limited). Never downloads the video itself.
+///
+/// `disk_only`: the listing already told the caller there are no Telegram
+/// thumb variants (`thumb_available=false`) — serve from the disk cache
+/// (where tier-C frames live) and return `none` on a miss instead of
+/// burning a guaranteed-miss Telegram round-trip (media resolve + inline
+/// extract + thumb pick all deterministically miss).
 #[tauri::command]
 pub async fn cmd_get_video_thumb(
     message_id: i32,
     folder_id: Option<i64>,
+    disk_only: Option<bool>,
     app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
     bw_state: State<'_, BandwidthManager>,
@@ -387,6 +394,13 @@ pub async fn cmd_get_video_thumb(
     let Some(client) = client_opt else {
         return Ok(VideoThumbResult { data_url: None, source: "none" });
     };
+
+    // disk_only: thumb_available=false from the listing — the Telegram tiers
+    // below (media resolve → inline extract → thumb pick) are guaranteed
+    // misses; skip the round-trip (see doc comment).
+    if disk_only.unwrap_or(false) {
+        return Ok(VideoThumbResult { data_url: None, source: "none" });
+    }
 
     // Resolve media via media_cache first — a per-card get_messages_by_id
     // burst is an unthrottled FLOOD_PREMIUM_WAIT vector (server.rs comment).

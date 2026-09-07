@@ -15,6 +15,13 @@ export interface TelegramFile {
      * view merges peers under one listing).
      */
     folder_id?: number | null;
+    /**
+     * Whether Telegram has any thumbnail variants for this message
+     * (FileMetadata.thumb_available from the listing). false → the hook
+     * probes tier-B's disk cache only (no Telegram round-trip) and falls
+     * straight to tier-C for the ffmpeg frame.
+     */
+    thumb_available?: boolean;
 }
 
 export interface TelegramFolder {

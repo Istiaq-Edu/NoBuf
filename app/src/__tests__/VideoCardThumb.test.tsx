@@ -5,6 +5,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(() => Promise.resolve()) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
 
+// getStreamInfo mock: module-mocked so per-test stream-info state can't leak
+// through useDropStreamUpload's cachedStreamInfo (the real cache persists
+// across tests and poisoned earlier runs with a non-StreamInfo invoke result).
+const { mockStreamInfo } = vi.hoisted(() => ({
+    mockStreamInfo: { token: 'tok', base_url: 'http://127.0.0.1:1', video_base_url: '', alive: true },
+}));
+vi.mock('../hooks/useDropStreamUpload', () => ({
+    getStreamInfo: async () => ({ ...mockStreamInfo }),
+}));
+
 import {
     thumbKey,
     fileFolderId,
@@ -16,7 +26,11 @@ import {
     __invalidateFolderForTests,
     __resetTierCEnabledForTests,
     __seedTierCSpendForTests,
+    __clearTierCGatesForTests,
+    __fetchTierCForTests,
+    __pendingRequeueKeysForTests,
     evictThumbKey,
+    retryThumbFromTierC,
     useVideoCardThumb,
     THUMB_POOL_MAX_CONCURRENT,
 } from '../hooks/useVideoCardThumb';
@@ -24,15 +38,20 @@ import { invoke } from '@tauri-apps/api/core';
 import type { TelegramFile } from '../types';
 
 /**
- * Video grid-thumbnail hook tests (video_thumb spec §2.8, Phase 2).
+ * Video grid-thumbnail hook tests (video_thumb spec §2.8, Phase 2 + P2
+ * review-fix suite).
  *
- * Covers the spec's five Phase-2 test classes:
- *  1. composite keying (the cross-peer collision regression — frontend P0)
- *  2. unified pool concurrency + playback gate
- *  3. StrictMode double-mount dedupe (fire-and-forget generation)
- *  4. failure/none caching semantics
- *  5. folder invalidation on documents-changed (uploads-only)
- * plus the pure-helper truth tables (staticThumbTime clamp, formatDuration).
+ * Class 1  composite keying (cross-peer collision — frontend P0)
+ * Class 2  unified pool concurrency + playback gate
+ * Class 3  StrictMode double-mount dedupe
+ * Class 4  failure/none/vault semantics
+ * Class 5  folder invalidation (documents-changed, uploads-only)
+ * Class 6  tier-C HTTP outcome classification — ok/busy/defer/retryable/
+ *          failed against a stubbed fetch (P2-review: the old suite never
+ *          executed fetchTierC at all)
+ * Class 7  thumb_available fast path (disk_only probe → tier-C)
+ * Class 8  corrupt-JPEG in-place retry with loop cap
+ * Class 9  pacing gates (dispatch floor + completion gap, slot-free defers)
  */
 
 function makeFile(overrides: Partial<TelegramFile> = {}): TelegramFile {
@@ -42,7 +61,7 @@ function makeFile(overrides: Partial<TelegramFile> = {}): TelegramFile {
         size: 1024,
         sizeStr: '1 KB',
         type: 'file',
-        duration: 120,
+        duration: 60,
         ...overrides,
     };
 }
@@ -54,18 +73,39 @@ const deferred = <T,>() => {
     return { promise, resolve, reject };
 };
 
+/** fetch stub returning an ok JPEG response. */
+function stubFetchOk(bytes = 'fresh-jpeg-bytes') {
+    return vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob([bytes], { type: 'image/jpeg' }) }));
+}
+
+/** fetch stub returning a given HTTP status. */
+function stubFetchStatus(status: number) {
+    return vi.fn(async () => ({ ok: status < 400, status, blob: async () => new Blob() }));
+}
+
+/** fetch stub that hangs until its abort signal fires (then rejects). */
+function stubFetchHangUntilAbort() {
+    return vi.fn((_u: string, init?: RequestInit) => new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')));
+    }));
+}
+
 beforeEach(() => {
     __resetThumbModuleForTests();
     __resetTierCEnabledForTests();
+    __clearTierCGatesForTests();
+    mockStreamInfo.alive = true;
     vi.clearAllMocks();
     vi.mocked(invoke).mockImplementation(() => Promise.resolve());
 });
 
 afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
 });
 
-// ─── Pure helpers ─────────────────────────────────────────────────────────
+// ─── Class 1: pure helpers + keying ───────────────────────────────────────
 
 describe('thumbKey composite keying', () => {
     it('builds {folderKey}:{messageId}', () => {
@@ -75,7 +115,6 @@ describe('thumbKey composite keying', () => {
     });
 
     it('distinct folders with the same message id produce distinct keys (frontend P0)', () => {
-        // Saved Messages msg 500 vs channel 200 msg 500 — different media.
         expect(thumbKey(null, 500)).not.toBe(thumbKey(200, 500));
         expect(thumbKey(100, 500)).not.toBe(thumbKey(200, 500));
     });
@@ -85,7 +124,6 @@ describe('fileFolderId — source peer first', () => {
     it('uses the file\'s own folder_id when present (search view)', () => {
         const f = makeFile({ folder_id: 777 });
         expect(fileFolderId(f, null)).toBe(777);
-        // Even when a view-context folder is also set, the file's own wins.
         expect(fileFolderId(f, 999)).toBe(777);
     });
 
@@ -105,12 +143,10 @@ describe('staticThumbTime', () => {
     });
 
     it('seeks 10% of duration clamped to [1, duration-0.5]', () => {
-        expect(staticThumbTime(120)).toBeCloseTo(12, 5);   // 10% of 2min
-        expect(staticThumbTime(6000)).toBeCloseTo(600, 5); // 10% of 100min
-        // Short videos: 10% < 1s → floor at 1s.
+        expect(staticThumbTime(120)).toBeCloseTo(12, 5);
+        expect(staticThumbTime(6000)).toBeCloseTo(600, 5);
         expect(staticThumbTime(8)).toBe(1);
-        // Clamp ceiling: 10% past duration-0.5 → cap (sub-second video).
-        expect(staticThumbTime(1.2)).toBeCloseTo(0.7, 5);  // min(0.12→1, 0.7)=0.7
+        expect(staticThumbTime(1.2)).toBeCloseTo(0.7, 5);
     });
 });
 
@@ -129,7 +165,7 @@ describe('formatDuration', () => {
     });
 });
 
-// ─── Module state: playback gate, eviction, invalidation ─────────────────
+// ─── Module state: playback gate ──────────────────────────────────────────
 
 describe('playback-busy signal', () => {
     it('defaults to idle and toggles', () => {
@@ -141,81 +177,9 @@ describe('playback-busy signal', () => {
     });
 });
 
-describe('__invalidateFolderForTests (documents-changed semantics)', () => {
-    it('clears only the event folder\'s keys', async () => {
-        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
-        const hook = renderHook(makeFile({ id: 1 }), 100, true);
-        await vi.waitFor(() => expect(hook.lastState().status).toBe('ready'));
-        expect(hook.lastState().dataUrl).toBe('data:image/jpeg;base64,AAA');
+// ─── Hook driver (mounts the SHIPPED hook — no local copies) ──────────────
 
-        // A different folder's cached entry must survive.
-        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,BBB', source: 'stripped' });
-        const hook2 = renderHook(makeFile({ id: 2, folder_id: 200 }), null, true);
-        await vi.waitFor(() => expect(hook2.lastState().status).toBe('ready'));
-
-        __invalidateFolderForTests(100);
-        // folder-100 entry gone → next mount re-generates.
-        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,NEW', source: 'stripped' });
-        const hook3 = renderHook(makeFile({ id: 1, folder_id: 100 }), 100, true);
-        await vi.waitFor(() => expect(hook3.lastState().dataUrl).toBe('data:image/jpeg;base64,NEW'));
-        // folder-200 entry still cached → invoke NOT called for it.
-        const before = vi.mocked(invoke).mock.calls.length;
-        const hook4 = renderHook(makeFile({ id: 2, folder_id: 200 }), null, true);
-        await vi.waitFor(() => expect(hook4.lastState().status).toBe('ready'));
-        expect(vi.mocked(invoke).mock.calls.length).toBe(before);
-        expect(hook4.lastState().dataUrl).toBe('data:image/jpeg;base64,BBB');
-    });
-});
-
-describe('evictThumbKey (img onError path, spec edge 5)', () => {
-    it('evicts exactly the targeted key from the memory cache', async () => {
-        vi.mocked(invoke).mockResolvedValue({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
-        const a = renderHook(makeFile({ id: 1 }), 100, true);
-        const b = renderHook(makeFile({ id: 2 }), 100, true);
-        await vi.waitFor(() => expect(a.lastState().status).toBe('ready'));
-        await vi.waitFor(() => expect(b.lastState().status).toBe('ready'));
-
-        evictThumbKey(100, 1);
-        // Key 1 regenerates; key 2 stays cached (no new invoke for it).
-        const callsBefore = vi.mocked(invoke).mock.calls.length;
-        const a2 = renderHook(makeFile({ id: 1 }), 100, true);
-        await vi.waitFor(() => expect(a2.lastState().status).toBe('ready'));
-        expect(vi.mocked(invoke).mock.calls.length).toBeGreaterThan(callsBefore);
-        const b2 = renderHook(makeFile({ id: 2 }), 100, true);
-        await vi.waitFor(() => expect(b2.lastState().status).toBe('ready'));
-        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore + 1); // only a2's regen
-    });
-
-    it('evicts the SOURCE-peer key for search-view files (file.folder_id ≠ view context)', async () => {
-        // Regression (P2-review self-audit): FileCard's onError must evict
-        // by fileFolderId(file, view) — for a search card (folder_id=200,
-        // activeFolderId=null) the cache key is 200:id, NOT home:id.
-        vi.mocked(invoke).mockResolvedValue({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
-        const h = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
-        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
-
-        // The WRONG key (view-context-only) must NOT evict the entry…
-        evictThumbKey(null, 5);
-        const callsBefore = vi.mocked(invoke).mock.calls.length;
-        const h2 = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
-        await vi.waitFor(() => expect(h2.lastState().status).toBe('ready'));
-        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore); // served from cache
-
-        // …the SOURCE-peer key MUST.
-        evictThumbKey(fileFolderId(makeFile({ folder_id: 200 }), null), 5);
-        const h3 = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
-        await vi.waitFor(() => expect(h3.lastState().status).toBe('ready'));
-        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore + 1); // regenerated
-    });
-});
-
-// ─── Pool behavior via the hook (drives the real enqueue path) ────────────
-
-/**
- * Minimal hook driver: mounts the hook on a stub component so tests exercise
- * the SHIPPED useVideoCardThumb (not a local copy — local-copy trap).
- */
-import { render, act, waitFor } from '@testing-library/react';
+import { render, act } from '@testing-library/react';
 import * as React from 'react';
 
 interface HookHandle {
@@ -242,6 +206,71 @@ function renderHook(file: TelegramFile, folderId: number | null, enabled: boolea
     };
 }
 
+// ─── Class 5: folder invalidation ─────────────────────────────────────────
+
+describe('__invalidateFolderForTests (documents-changed semantics)', () => {
+    it('clears only the event folder\'s keys', async () => {
+        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
+        const hook = renderHook(makeFile({ id: 1 }), 100, true);
+        await vi.waitFor(() => expect(hook.lastState().status).toBe('ready'));
+        expect(hook.lastState().dataUrl).toBe('data:image/jpeg;base64,AAA');
+
+        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,BBB', source: 'stripped' });
+        const hook2 = renderHook(makeFile({ id: 2, folder_id: 200 }), null, true);
+        await vi.waitFor(() => expect(hook2.lastState().status).toBe('ready'));
+
+        __invalidateFolderForTests(100);
+        vi.mocked(invoke).mockResolvedValueOnce({ data_url: 'data:image/jpeg;base64,NEW', source: 'stripped' });
+        const hook3 = renderHook(makeFile({ id: 1, folder_id: 100 }), 100, true);
+        await vi.waitFor(() => expect(hook3.lastState().dataUrl).toBe('data:image/jpeg;base64,NEW'));
+        const before = vi.mocked(invoke).mock.calls.length;
+        const hook4 = renderHook(makeFile({ id: 2, folder_id: 200 }), null, true);
+        await vi.waitFor(() => expect(hook4.lastState().status).toBe('ready'));
+        expect(vi.mocked(invoke).mock.calls.length).toBe(before);
+        expect(hook4.lastState().dataUrl).toBe('data:image/jpeg;base64,BBB');
+    });
+});
+
+// ─── eviction (spec edge 5 base API) ──────────────────────────────────────
+
+describe('evictThumbKey (bare-evict API)', () => {
+    it('evicts exactly the targeted key from the memory cache', async () => {
+        vi.mocked(invoke).mockResolvedValue({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
+        const a = renderHook(makeFile({ id: 1 }), 100, true);
+        const b = renderHook(makeFile({ id: 2 }), 100, true);
+        await vi.waitFor(() => expect(a.lastState().status).toBe('ready'));
+        await vi.waitFor(() => expect(b.lastState().status).toBe('ready'));
+
+        evictThumbKey(100, 1);
+        const callsBefore = vi.mocked(invoke).mock.calls.length;
+        const a2 = renderHook(makeFile({ id: 1 }), 100, true);
+        await vi.waitFor(() => expect(a2.lastState().status).toBe('ready'));
+        expect(vi.mocked(invoke).mock.calls.length).toBeGreaterThan(callsBefore);
+        const b2 = renderHook(makeFile({ id: 2 }), 100, true);
+        await vi.waitFor(() => expect(b2.lastState().status).toBe('ready'));
+        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore + 1);
+    });
+
+    it('evicts the SOURCE-peer key for search-view files (folder_id ≠ view context)', async () => {
+        vi.mocked(invoke).mockResolvedValue({ data_url: 'data:image/jpeg;base64,AAA', source: 'stripped' });
+        const h = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
+
+        evictThumbKey(null, 5); // WRONG key — must not evict
+        const callsBefore = vi.mocked(invoke).mock.calls.length;
+        const h2 = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
+        await vi.waitFor(() => expect(h2.lastState().status).toBe('ready'));
+        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore);
+
+        evictThumbKey(fileFolderId(makeFile({ folder_id: 200 }), null), 5); // RIGHT key
+        const h3 = renderHook(makeFile({ id: 5, folder_id: 200 }), null, true);
+        await vi.waitFor(() => expect(h3.lastState().status).toBe('ready'));
+        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore + 1);
+    });
+});
+
+// ─── Class 2: unified pool ────────────────────────────────────────────────
+
 describe('unified generation pool', () => {
     it(`caps concurrent generations at ${THUMB_POOL_MAX_CONCURRENT}`, async () => {
         const gates = Array.from({ length: 5 }, () => deferred<void>());
@@ -250,15 +279,12 @@ describe('unified generation pool', () => {
         vi.mocked(invoke).mockImplementation(async () => {
             active++;
             maxActive = Math.max(maxActive, active);
-            await gates[0].promise; // all jobs await the same gate
+            await gates[0].promise;
             active--;
             return { data_url: 'data:image/jpeg;base64,X', source: 'stripped' };
         });
-        const hooks = [1, 2, 3, 4, 5].map((i) =>
-            renderHook(makeFile({ id: i }), 100, true),
-        );
+        const hooks = [1, 2, 3, 4, 5].map((i) => renderHook(makeFile({ id: i }), 100, true));
         await vi.waitFor(() => expect(maxActive).toBe(THUMB_POOL_MAX_CONCURRENT));
-        // Release; everything settles.
         gates.forEach((g) => g.resolve());
         await vi.waitFor(() =>
             expect(hooks.every((h) => h.lastState().status === 'ready')).toBe(true),
@@ -277,12 +303,10 @@ describe('unified generation pool', () => {
         });
         const h = renderHook(makeFile({ id: 10 }), 100, true);
         await vi.waitFor(() => expect(started).toBe(1));
-        // Busy: second card queues but must not start.
         setPlaybackBusy(true);
         const h2 = renderHook(makeFile({ id: 11 }), 100, true);
         await new Promise((r) => setTimeout(r, 50));
         expect(started).toBe(1);
-        // Idle: dispatch resumes.
         setPlaybackBusy(false);
         await vi.waitFor(() => expect(started).toBe(2));
         gate.resolve();
@@ -293,6 +317,8 @@ describe('unified generation pool', () => {
     });
 });
 
+// ─── Class 3: StrictMode dedupe ───────────────────────────────────────────
+
 describe('StrictMode double-mount (fire-and-forget dedupe)', () => {
     it('enqueues exactly one generation per key across double mounts', async () => {
         let invokeCount = 0;
@@ -301,31 +327,31 @@ describe('StrictMode double-mount (fire-and-forget dedupe)', () => {
             return { data_url: 'data:image/jpeg;base64,OK', source: 'stripped' };
         });
         const h = renderHook(makeFile({ id: 20 }), 100, true);
-        // Simulate StrictMode: unmount (detach) + immediate remount.
         h.unmount();
         const h2 = renderHook(makeFile({ id: 20 }), 100, true);
         await vi.waitFor(() => expect(h2.lastState().status).toBe('ready'));
-        // The module queue deduped by key: one generation ran in total.
         expect(invokeCount).toBe(1);
         h2.unmount();
     });
 });
 
+// ─── Class 4: failure/none/vault semantics ────────────────────────────────
+
 describe('failure semantics (spec §2.5)', () => {
-    it('caches source:"none" results for the session (no re-probe on remount)', async () => {
+    it('caches terminal failures for the session (no re-probe on remount)', async () => {
         let invokeCount = 0;
         vi.mocked(invoke).mockImplementation(async (cmd: string) => {
             if (cmd === 'cmd_get_video_thumb') invokeCount++;
             return { data_url: null, source: 'none' };
         });
-        // fetch for tier-C will also fail (fetch not stubbed → rejects or 404s
-        // in node; the hook catches and treats as null).
+        // tier-B none → tier-C: stub a definitive 502 (no frame).
+        vi.stubGlobal('fetch', stubFetchStatus(502));
         const h = renderHook(makeFile({ id: 30 }), 100, true);
-        await vi.waitFor(() => expect(['none', 'failed']).toContain(h.lastState().status));
+        await vi.waitFor(() => expect(h.lastState().status).toBe('failed'));
         h.unmount();
         const h2 = renderHook(makeFile({ id: 30 }), 100, true);
         await new Promise((r) => setTimeout(r, 30));
-        // No new generation — the session cache answered.
+        expect(h2.lastState().status).toBe('failed'); // session cache answered
         expect(invokeCount).toBe(1);
         h2.unmount();
     });
@@ -333,34 +359,261 @@ describe('failure semantics (spec §2.5)', () => {
     it('never treats "Vault locked" as a file failure', async () => {
         vi.mocked(invoke).mockRejectedValueOnce('Vault locked');
         const h = renderHook(makeFile({ id: 40 }), 100, true);
-        // Vault denial → status none, NOT failed, and not retried into tier C
-        // beyond the single fetch attempt (fetch unstubbed → fails quietly).
         await vi.waitFor(() => expect(h.lastState().status).toBe('none'));
         h.unmount();
     });
 });
 
-describe('tier-C budget gate (spec §2.5: ≤30MB/min)', () => {
-    it('skips tier-C fetches when the rolling budget is exhausted', async () => {
-        // Exhaust the budget without transferring anything.
+// ─── Class 6: tier-C HTTP outcome classification ──────────────────────────
+
+describe('fetchTierC outcome classification (stubbed fetch)', () => {
+    it('ok: returns dataUrl, records spend, persists via cmd_cache_video_thumb', async () => {
+        const fetchMock = stubFetchOk();
+        vi.stubGlobal('fetch', fetchMock);
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 7, duration: 60 });
+        expect(out.kind).toBe('ok');
+        if (out.kind !== 'ok') return;
+        expect(out.dataUrl.startsWith('data:')).toBe(true);
+        // URL contract: /thumb/{folder}/{msg}?token&time&duration&w=320
+        const url = String(fetchMock.mock.calls[0][0]);
+        expect(url).toBe('http://127.0.0.1:1/thumb/100/7?token=tok&time=6.000&duration=60&w=320');
+        const persisted = vi.mocked(invoke).mock.calls.find((c) => c[0] === 'cmd_cache_video_thumb');
+        expect(persisted).toBeDefined();
+        expect((persisted![1] as Record<string, unknown>).jpegB64).toBeTruthy();
+    });
+
+    it('503 → retryable (never a session mark)', async () => {
+        vi.stubGlobal('fetch', stubFetchStatus(503));
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 8, duration: 60 });
+        expect(out.kind).toBe('retryable');
+    });
+
+    it('429 → retryable', async () => {
+        vi.stubGlobal('fetch', stubFetchStatus(429));
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 9, duration: 60 });
+        expect(out.kind).toBe('retryable');
+    });
+
+    it('502 → failed (definitive for this session)', async () => {
+        vi.stubGlobal('fetch', stubFetchStatus(502));
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 10, duration: 60 });
+        expect(out.kind).toBe('failed');
+    });
+
+    it('empty blob → failed', async () => {
+        vi.stubGlobal('fetch', stubFetchOk(''));
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 11, duration: 60 });
+        expect(out.kind).toBe('failed');
+    });
+
+    it('network error → retryable', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed'); }));
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 12, duration: 60 });
+        expect(out.kind).toBe('retryable');
+    });
+
+    it('15s timeout → failed (fake timers)', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('fetch', stubFetchHangUntilAbort());
+        const p = __fetchTierCForTests({ folderId: 100, messageId: 13, duration: 60 });
+        await vi.advanceTimersByTimeAsync(0); // flush microtasks: fetch starts, timer arms
+        await vi.advanceTimersByTimeAsync(15_000);
+        const out = await p;
+        expect(out.kind).toBe('failed');
+    });
+
+    it('playback abort mid-fetch → busy (not failed); next dispatch pays only the 300ms floor, not the 1.5s pacing gap', async () => {
+        vi.stubGlobal('fetch', stubFetchHangUntilAbort());
+        const p = __fetchTierCForTests({ folderId: 100, messageId: 14, duration: 60 });
+        await vi.waitFor(() => expect(vi.mocked(globalThis.fetch)).toHaveBeenCalled());
+        setPlaybackBusy(true); // sweep aborts the in-flight fetch
+        const out = await p;
+        expect(out.kind).toBe('busy');
+        setPlaybackBusy(false);
+        // No completion was stamped → only the 300ms dispatch floor can defer
+        // the next fetch. Wait past it, then the dispatch must go through.
+        await new Promise((r) => setTimeout(r, 350));
+        vi.stubGlobal('fetch', stubFetchOk());
+        const out2 = await __fetchTierCForTests({ folderId: 100, messageId: 15, duration: 60 });
+        expect(out2.kind).toBe('ok');
+    });
+
+    it('budget exhausted → defer without any fetch', async () => {
         __seedTierCSpendForTests(30 * 1024 * 1024);
-        let fetchCalled = false;
-        vi.stubGlobal('fetch', vi.fn(async () => {
-            fetchCalled = true;
-            throw new Error('must not be reached');
-        }));
-        try {
-            // Tier B returns none → hook falls to tier C → gate must skip it.
-            vi.mocked(invoke).mockResolvedValue({ data_url: null, source: 'none' });
-            const h = renderHook(makeFile({ id: 60 }), 100, true);
-            await vi.waitFor(() => expect(['none', 'failed']).toContain(h.lastState().status));
-            expect(fetchCalled).toBe(false);
-            h.unmount();
-        } finally {
-            vi.unstubAllGlobals();
+        const fetchMock = vi.fn(async () => { throw new Error('must not be reached'); });
+        vi.stubGlobal('fetch', fetchMock);
+        const out = await __fetchTierCForTests({ folderId: 100, messageId: 16, duration: 60 });
+        expect(out.kind).toBe('defer');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('pacing gate after a completion → defer (slot released, fetch skipped)', async () => {
+        vi.stubGlobal('fetch', stubFetchOk());
+        const first = await __fetchTierCForTests({ folderId: 100, messageId: 17, duration: 60 });
+        expect(first.kind).toBe('ok');
+        const second = await __fetchTierCForTests({ folderId: 100, messageId: 18, duration: 60 });
+        expect(second.kind).toBe('defer');
+        if (second.kind === 'defer') {
+            expect(second.dueAt).toBeGreaterThan(Date.now());
         }
     });
 });
+
+describe('retryable outcomes requeue instead of session-marking (hook-level)', () => {
+    it('a 503 tier-C leaves the key pending-requeue, not failed', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') return { data_url: null, source: 'none' };
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchStatus(503));
+        const h = renderHook(makeFile({ id: 50 }), 100, true);
+        // The card must stay 'generating' (requeued), never 'failed'.
+        await vi.waitFor(() => expect(__pendingRequeueKeysForTests()).toContain('100:50'));
+        await new Promise((r) => setTimeout(r, 50));
+        expect(h.lastState().status).toBe('generating');
+        h.unmount();
+    });
+
+    it('a busy-aborted tier-C requeues and completes after idle (full cycle)', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') return { data_url: null, source: 'none' };
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchHangUntilAbort());
+        const h = renderHook(makeFile({ id: 51 }), 100, true);
+        await vi.waitFor(() => expect(vi.mocked(globalThis.fetch)).toHaveBeenCalled());
+        setPlaybackBusy(true); // abort mid-generation
+        // The key must NOT be session-marked: status stays generating.
+        await vi.waitFor(() => expect(h.lastState().status === 'failed' || h.lastState().status === 'none').toBe(false));
+        expect(h.lastState().status).toBe('generating');
+        setPlaybackBusy(false);
+        // Idle re-pump: the requeued job runs — now let it succeed.
+        vi.stubGlobal('fetch', stubFetchOk());
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'), { timeout: 3000 });
+        h.unmount();
+    });
+});
+
+// ─── Class 7: thumb_available fast path ───────────────────────────────────
+
+describe('thumb_available fast path (spec §2.1, disk_only probe)', () => {
+    it('thumb_available=false probes tier-B disk-only, then tier-C', async () => {
+        const seen: Array<Record<string, unknown> | undefined> = [];
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                seen.push(args);
+                return { data_url: null, source: 'none' }; // disk miss
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchOk());
+        const h = renderHook(makeFile({ id: 70, thumb_available: false }), 100, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'), { timeout: 3000 });
+        expect(seen.length).toBe(1);
+        expect(seen[0]).toMatchObject({ diskOnly: true, messageId: 70, folderId: 100 });
+        h.unmount();
+    });
+
+    it('thumb_available unset probes tier-B fully (no diskOnly flag)', async () => {
+        const seen: Array<Record<string, unknown> | undefined> = [];
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                seen.push(args);
+                return { data_url: 'data:image/jpeg;base64,NET', source: 'network' };
+            }
+            return {};
+        });
+        const h = renderHook(makeFile({ id: 71 }), 100, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
+        expect(seen.length).toBe(1);
+        expect(seen[0]).not.toMatchObject({ diskOnly: true });
+        h.unmount();
+    });
+});
+
+// ─── Class 8: corrupt-JPEG in-place retry ─────────────────────────────────
+
+describe('retryThumbFromTierC (spec edge 5: evict → retry → cap)', () => {
+    it('regenerates in place via tier-C, skipping tier-B', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,CORRUPT', source: 'cache' };
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchOk('retry-frame'));
+        const h = renderHook(makeFile({ id: 80 }), 100, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
+        expect(h.lastState().dataUrl).toBe('data:image/jpeg;base64,CORRUPT');
+
+        act(() => { retryThumbFromTierC(100, 80); });
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'), { timeout: 3000 });
+        // The new frame came from tier-C ('retry-frame' b64), not tier-B.
+        expect(h.lastState().dataUrl).toBe('data:image/jpeg;base64,cmV0cnktZnJhbWU=');
+        const bCalls = vi.mocked(invoke).mock.calls.filter((c) => c[0] === 'cmd_get_video_thumb').length;
+        expect(bCalls).toBe(1); // initial mount only — retry skipped tier-B
+        h.unmount();
+    });
+
+    it('caps at 2 retries, then marks the key session-failed', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,CORRUPT', source: 'cache' };
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchOk('still-corrupt'));
+        const h = renderHook(makeFile({ id: 81 }), 100, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
+
+        act(() => { retryThumbFromTierC(100, 81); }); // retry 1 → tier-C ok
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'), { timeout: 3000 });
+
+        act(() => { retryThumbFromTierC(100, 81); }); // retry 2 → tier-C ok (paced)
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'), { timeout: 4000 });
+
+        act(() => { retryThumbFromTierC(100, 81); }); // retry 3 → capped
+        await vi.waitFor(() => expect(h.lastState().status).toBe('failed'));
+        h.unmount();
+    });
+});
+
+// ─── Class 9: slot-free defers ────────────────────────────────────────────
+
+describe('pacing defers release pool slots', () => {
+    it('a deferred tier-C job does not starve concurrent tier-B generation', async () => {
+        // id → tier-B response: 90/91 miss (tier-C), 92/93 hit (tier-B only).
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                const mid = args?.messageId as number;
+                return mid === 90 || mid === 91
+                    ? { data_url: null, source: 'none' }
+                    : { data_url: `data:image/jpeg;base64,B${mid}`, source: 'stripped' };
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchOk());
+
+        // A: tier-C ok — stamps the completion gate (1.5s pacing).
+        const hA = renderHook(makeFile({ id: 90 }), 100, true);
+        await vi.waitFor(() => expect(hA.lastState().status).toBe('ready'));
+
+        // B, C, D together: B's tier-C must defer behind A's completion gate;
+        // C and D's tier-B generations must complete WHILE B waits.
+        const hB = renderHook(makeFile({ id: 91 }), 100, true);
+        const hC = renderHook(makeFile({ id: 92 }), 100, true);
+        const hD = renderHook(makeFile({ id: 93 }), 100, true);
+        await vi.waitFor(() =>
+            expect(hC.lastState().status === 'ready' && hD.lastState().status === 'ready').toBe(true),
+        { timeout: 2000 });
+        // B is still behind its 1.5s gate — and that did NOT block C/D.
+        expect(hB.lastState().status).toBe('generating');
+        expect(__pendingRequeueKeysForTests()).toContain('100:91');
+        hA.unmount(); hB.unmount(); hC.unmount(); hD.unmount();
+    });
+});
+
+// ─── enabled gate ─────────────────────────────────────────────────────────
 
 describe('enabled gate', () => {
     it('does nothing for non-video files or disabled hooks', async () => {

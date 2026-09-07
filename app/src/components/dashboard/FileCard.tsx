@@ -6,7 +6,7 @@ import { TelegramFile } from '../../types';
 import { FileTypeIcon } from '../FileTypeIcon';
 import { useCacheSession } from '../../context/CacheSessionContext';
 import { isVideoFile } from '../../utils';
-import { useVideoCardThumb, evictThumbKey, fileFolderId } from '../../hooks/useVideoCardThumb';
+import { useVideoCardThumb, retryThumbFromTierC, fileFolderId } from '../../hooks/useVideoCardThumb';
 
 interface FileCardProps {
     file: TelegramFile;
@@ -46,12 +46,11 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
     // takes over only for videos (images never set the video hook's state).
     const videoThumbUrl = isVideo && videoThumb.status === 'ready' ? videoThumb.dataUrl : null;
     const [videoThumbShown, setVideoThumbShown] = useState(false);
-    // Corrupt JPEG eviction (spec edge 5): drop the bad entry so the next
-    // mount regenerates instead of showing a broken image all session.
+    // Corrupt-JPEG in-place retry (spec edge 5: evict → one retry → tier-C).
     // Keyed by the file's SOURCE peer (fileFolderId), matching the hook —
     // bare activeFolderId would miss search-view keys (folder_id ≠ view).
     const onVideoThumbError = useCallback(() => {
-        evictThumbKey(fileFolderId(file, activeFolderId ?? null), file.id);
+        retryThumbFromTierC(fileFolderId(file, activeFolderId ?? null), file.id);
         setVideoThumbShown(false);
     }, [activeFolderId, file]);
 
