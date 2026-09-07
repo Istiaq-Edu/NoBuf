@@ -13,6 +13,7 @@ import { TopBar } from './dashboard/TopBar';
 import { FileExplorer } from './dashboard/FileExplorer';
 import { TransferPanel } from './dashboard/TransferPanel';
 import { cancelStaging } from '../hooks/useDroppedFileUpload';
+import { setPlaybackBusy } from '../hooks/useVideoCardThumb';
 import { MoveToFolderModal } from './dashboard/MoveToFolderModal';
 import { PreviewModal } from './dashboard/PreviewModal';
 import { ArchiveViewerModal } from './dashboard/ArchiveViewerModal';
@@ -615,6 +616,17 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         }
     }, [splitFlow]);
     const { downloadQueue, queueDownload, queueDownloadWithSavePath, clearFinished: clearDownloads, cancelAll: cancelDownloads, cancelItem: cancelDownloadItem, retryItem: retryDownloadItem } = useFileDownload(store);
+
+    // Video-thumb playback gate (video_thumb spec §2.5): one module-level
+    // signal — no prop drilling, zero card re-renders. Busy = a video is
+    // open in the player OR downloads are in flight; the thumb pool then
+    // cancels in-flight tier-C fetches and pauses dispatch until idle.
+    useEffect(() => {
+        const downloadsBusy = downloadQueue.some(
+            (i) => i.status === 'pending' || i.status === 'downloading',
+        );
+        setPlaybackBusy(playingFile !== null || downloadsBusy);
+    }, [playingFile, downloadQueue]);
 
     // Sync active download progress to cacheSession badge so the percentage stays accurate
     useEffect(() => {

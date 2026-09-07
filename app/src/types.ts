@@ -6,6 +6,15 @@ export interface TelegramFile {
     created_at?: string;
     type?: 'folder' | 'file';
     duration?: number;
+    /**
+     * The file's SOURCE peer id (folder/channel/chat). Populated by the
+     * backend listing (FileMetadata.folder_id) at runtime; typed optional
+     * because callers construct TelegramFile synthetically in places.
+     * Load-bearing for thumbnails: message ids are unique per peer only,
+     * so cache keys must use this, not the view's activeFolderId (search
+     * view merges peers under one listing).
+     */
+    folder_id?: number | null;
 }
 
 export interface TelegramFolder {

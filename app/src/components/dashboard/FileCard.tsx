@@ -1,10 +1,12 @@
 ﻿import { motion } from 'framer-motion';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Folder, Trash2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { TelegramFile } from '../../types';
 import { FileTypeIcon } from '../FileTypeIcon';
 import { useCacheSession } from '../../context/CacheSessionContext';
+import { isVideoFile } from '../../utils';
+import { useVideoCardThumb, evictThumbKey } from '../../hooks/useVideoCardThumb';
 
 interface FileCardProps {
     file: TelegramFile;
@@ -34,6 +36,22 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
     const [thumbnailLoading, setThumbnailLoading] = useState(false);
     const cacheSession = useCacheSession();
     const cacheInfo = cacheSession.getCacheInfo(file.id);
+
+    // Video grid thumbnails (video_thumb spec §2.5/§2.6): replaces the
+    // generic video icon with a real frame once generated. Image files keep
+    // their existing cmd_get_thumbnail path below — untouched.
+    const isVideo = !isFolder && isVideoFile(file.name);
+    const videoThumb = useVideoCardThumb(file, activeFolderId ?? null, isVideo);
+    // Single render source: image thumbnails keep priority; the video thumb
+    // takes over only for videos (images never set the video hook's state).
+    const videoThumbUrl = isVideo && videoThumb.status === 'ready' ? videoThumb.dataUrl : null;
+    const [videoThumbShown, setVideoThumbShown] = useState(false);
+    // Corrupt JPEG eviction (spec edge 5): drop the bad entry so the next
+    // mount regenerates instead of showing a broken image all session.
+    const onVideoThumbError = useCallback(() => {
+        evictThumbKey(activeFolderId ?? null, file.id);
+        setVideoThumbShown(false);
+    }, [activeFolderId, file.id]);
 
     // Lazy load thumbnail for image files
     useEffect(() => {
@@ -112,6 +130,19 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                             src={thumbnail}
                             alt={file.name}
                             className="w-full h-full object-cover"
+                        />
+                        {/* Gradient overlay for text readability */}
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+                    </div>
+                ) : videoThumbUrl ? (
+                    <div className="absolute inset-0">
+                        <img
+                            src={videoThumbUrl}
+                            alt={file.name}
+                            className="w-full h-full object-cover"
+                            style={{ opacity: videoThumbShown ? 1 : 0, transition: 'opacity 150ms ease-in' }}
+                            onLoad={() => setVideoThumbShown(true)}
+                            onError={onVideoThumbError}
                         />
                         {/* Gradient overlay for text readability */}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />

@@ -15,6 +15,8 @@ interface StreamInfo {
     token: string;
     base_url: string;
     video_base_url: string;
+    /** False when the actix server failed to bind (cmd_get_stream_info). */
+    alive?: boolean;
 }
 
 let cachedStreamInfo: StreamInfo | null = null;
