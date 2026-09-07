@@ -144,7 +144,6 @@ function tierCBudgetRemaining(now: number): number {
     const spent = tierCSpend.reduce((a, [, b]) => a + b, 0);
     return Math.max(0, THUMB_TIER_C_BUDGET_BYTES_PER_MIN - spent);
 }
-void tierCBudgetRemaining; // budget accounting seam (Phase 3 scrub uses it)
 
 /** Test seam: reset all module state between tests. */
 export function __resetThumbModuleForTests(): void {
@@ -223,6 +222,15 @@ export function __resetTierCEnabledForTests(): void {
     cachedTierCEnabled = null;
 }
 
+/**
+ * Test seam: seed the tier-C spend window as if `bytes` had just been
+ * fetched — lets tests exhaust the 30MB/min budget without transferring
+ * 30MB through a stubbed fetch.
+ */
+export function __seedTierCSpendForTests(bytes: number): void {
+    tierCSpend.push([Date.now(), bytes]);
+}
+
 async function fetchTierC(ctx: TierCContext): Promise<string | null> {
     const now = Date.now();
     // Pacing: ≥300ms between dispatches, ≥1.5s after the last tier-C completion.
@@ -232,6 +240,11 @@ async function fetchTierC(ctx: TierCContext): Promise<string | null> {
     );
     if (waitFor > 0) await new Promise((r) => setTimeout(r, waitFor));
     if (playbackBusy) return null; // re-check after the sleep
+
+    // Budget gate (spec §2.5): over the 30MB/min rolling window → skip this
+    // tier-C fetch entirely. The card settles to none/failed for now; the
+    // spend window drains within 60s and later cards retry fresh.
+    if (tierCBudgetRemaining(Date.now()) <= 0) return null;
 
     const enabled = await tierCEnabled();
     if (!enabled) return null;
