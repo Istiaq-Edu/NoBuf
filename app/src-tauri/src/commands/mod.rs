@@ -190,6 +190,7 @@ pub mod normal_chats;
 pub mod opensubtitles;
 pub mod vault;
 pub mod vault_sync;
+pub mod video_thumb;
 
 pub use auth::*;
 pub use fs::*;
@@ -208,3 +209,4 @@ pub use sprite::*;
 pub use split_upload::*;
 pub use opensubtitles::*;
 pub use vault_sync::*;
+pub use video_thumb::*;

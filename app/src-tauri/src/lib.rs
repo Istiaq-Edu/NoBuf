@@ -323,6 +323,18 @@ pub fn run() {
             // Reclaim disk from crash-orphaned drop-staged files before anything else.
             crate::commands::fs::sweep_stale_staged_uploads();
 
+            // Vault video-thumb hygiene (video_thumb spec §2.2e): the vault
+            // starts LOCKED at every launch, so thumbnails of hidden scopes
+            // cached during an unlocked session must be purged before any
+            // listing can serve them.
+            {
+                let store = commands::vault::load_store(app.handle());
+                let mut hidden_peers: Vec<i64> = store.vaulted_folder_ids.clone();
+                hidden_peers.extend(store.vaulted_public_channel_ids.iter().copied());
+                hidden_peers.extend(store.vaulted_chat_ids.iter().copied());
+                commands::video_thumb::purge_video_thumbs_for_peers(app.handle(), &hidden_peers);
+            }
+
             // Load and apply persisted network settings (chunk size, keep-alive, speed limits)
             commands::utils::load_and_apply_network_settings(app.handle(), app.state::<TelegramState>().inner());
             app.manage(bandwidth::BandwidthManager::new(app.handle()));
@@ -536,6 +548,8 @@ pub fn run() {
             commands::cmd_test_all_dcs,
             commands::cmd_clean_cache,
             commands::cmd_get_thumbnail,
+            commands::cmd_get_video_thumb,
+            commands::cmd_cache_video_thumb,
             commands::cmd_get_stream_info,
             commands::streaming::cmd_probe_upload_route,
             commands::cmd_cancel_transfer,

@@ -44,6 +44,15 @@ fn extract_duration_from_media(d: &Media) -> Option<f64> {
     }
 }
 
+/// Filename-extension video check for the tier-A gate — some older clients
+/// upload videos with mime_type: None but a .mp4/.mkv name (spec §2.2a
+/// "video mime/ext"). Mirrors the frontend's VIDEO_EXTENSIONS set.
+fn is_video_ext(name: &str) -> bool {
+    const VIDEO_EXTS: [&str; 7] = ["mp4", "webm", "ogg", "mov", "mkv", "avi", "ts"];
+    let lower = name.to_lowercase();
+    VIDEO_EXTS.iter().any(|e| lower.ends_with(&format!(".{}", e)))
+}
+
 /// Rename a NoBuf folder (channel). Updates the Telegram channel title
 /// and appends the [NB] tag if missing. Updates peer cache.
 /// Adopted folders (F1): real rename WITHOUT re-appending [NB] — the original
@@ -1882,6 +1891,7 @@ pub async fn cmd_move_files(
 #[tauri::command]
 pub async fn cmd_get_files(
     folder_id: Option<i64>,
+    app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
 ) -> Result<Vec<FileMetadata>, String> {
     let client_opt = { state.client.lock().await.clone() };
@@ -1897,6 +1907,29 @@ pub async fn cmd_get_files(
     let mut msgs = client.iter_messages(&peer);
     while let Some(msg) = msgs.next().await.map_err(|e| e.to_string())? {
     if let Some(doc) = msg.media() {
+            // Tier-A video thumbnail extraction (video_thumb spec §2.2a):
+            // the message object already carries inline stripped-thumb bytes —
+            // writing them to the disk cache here costs ZERO extra API calls.
+            // Fire-and-forget so listing latency is unaffected.
+            let is_video_doc = matches!(&doc, Media::Document(d)
+                if d.mime_type().map(|m| m.starts_with("video/")).unwrap_or(false)
+                    || is_video_ext(d.name()));
+            if is_video_doc {
+                if let Some(jpeg) = crate::commands::video_thumb::extract_inline_thumb(&doc) {
+                    let ah = app_handle.clone();
+                    let fid = folder_id;
+                    let mid = msg.id();
+                    tauri::async_runtime::spawn(async move {
+                        if let Ok(path) = crate::commands::video_thumb::video_thumb_path(&ah, fid, mid) {
+                            if !path.exists() {
+                                if let Err(e) = crate::commands::video_thumb::write_thumb_atomic(&path, &jpeg) {
+                                    log::debug!("[VIDEO-THUMB] tier-A write failed for msg {}: {}", mid, e);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
             let (name, size, mime, ext, duration) = match &doc {
                 Media::Document(d) => {
                     // Filename-less media (mobile captures): synthesize a name
@@ -1922,9 +1955,17 @@ pub async fn cmd_get_files(
                 _ => ("Unknown".to_string(), 0, None, None, None),
             };
             files.push(FileMetadata {
-                id: msg.id() as i64, folder_id, name, size: size as u64, mime_type: mime, file_ext: ext, created_at: msg.date().to_string(), icon_type: "file".into(), duration
+                id: msg.id() as i64, folder_id, name, size: size as u64, mime_type: mime, file_ext: ext, created_at: msg.date().to_string(), icon_type: "file".into(), duration,
+                thumb_available: crate::commands::video_thumb::has_any_thumb(&doc),
             });
         }
+    }
+
+    // Tier-A cache hygiene: one prune per listing (not per-spawn — N spawns
+    // × read_dir would be its own problem) so the dominant write path can
+    // also trigger eviction (spec §2.4 pruned-not-wiped invariant).
+    if let Ok(dir) = crate::commands::video_thumb::video_thumb_dir(&app_handle) {
+        crate::commands::video_thumb::prune_video_thumb_cache(&dir);
     }
 
     Ok(files)
@@ -1992,7 +2033,8 @@ pub async fn cmd_search_global(
                     files.push(FileMetadata {
                         id: m.id as i64, folder_id, name, size,
                         mime_type: Some(mime), file_ext: ext,
-                        created_at: m.date.to_string(), icon_type: "file".into(), duration
+                        created_at: m.date.to_string(), icon_type: "file".into(), duration,
+                        thumb_available: crate::commands::video_thumb::has_thumbs_on_doc(&doc),
                     });
                 }
             }

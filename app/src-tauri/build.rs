@@ -36,6 +36,8 @@ fn main() {
                 "cmd_detect_vpn",
                 "cmd_clean_cache",
                 "cmd_get_thumbnail",
+                "cmd_get_video_thumb",
+                "cmd_cache_video_thumb",
                 "cmd_get_stream_info",
                 "cmd_probe_upload_route",
                 "cmd_cancel_transfer",

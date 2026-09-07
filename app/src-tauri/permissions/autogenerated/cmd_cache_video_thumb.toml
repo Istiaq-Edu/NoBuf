@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cmd-cache-video-thumb"
+description = "Enables the cmd_cache_video_thumb command without any pre-configured scope."
+commands.allow = ["cmd_cache_video_thumb"]
+
+[[permission]]
+identifier = "deny-cmd-cache-video-thumb"
+description = "Denies the cmd_cache_video_thumb command without any pre-configured scope."
+commands.deny = ["cmd_cache_video_thumb"]

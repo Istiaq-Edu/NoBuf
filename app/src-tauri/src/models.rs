@@ -27,6 +27,12 @@ pub struct FileMetadata {
     pub created_at: String, 
     pub icon_type: String, 
     pub duration: Option<f64>,
+    /// True when the document carries any Telegram thumbnail (inline
+    /// stripped bytes or a downloadable PhotoSize rung). Video cards skip
+    /// tier-B and go straight to the ffmpeg /thumb tier when false.
+    /// serde default keeps older persisted payloads parsing.
+    #[serde(default)]
+    pub thumb_available: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

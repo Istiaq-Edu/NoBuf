@@ -180,6 +180,16 @@ pub async fn cmd_clean_cache(
         }
     }
 
+    // Clean video card thumbnails (app_cache_dir/video-thumbs — the
+    // pruned-not-wiped cache used by cmd_get_video_thumb; cmd_clean_cache is
+    // the user-initiated "clear everything" path).
+    if let Ok(cache_dir) = app_handle.path().app_cache_dir() {
+        let video_thumb_dir = cache_dir.join("video-thumbs");
+        if video_thumb_dir.exists() {
+            let _ = std::fs::remove_dir_all(&video_thumb_dir);
+        }
+    }
+
     // Clean stream cache (the big one — can be GBs of .dat files)
     if let Some(cache_mgr) = app_handle.try_state::<crate::stream_cache::StreamCacheManager>() {
         if let Err(e) = cache_mgr.clear_all_robust() {

@@ -2018,6 +2018,10 @@ struct Fmp4Query {
     token: Option<String>,
     time: Option<f64>,
     byte_offset: Option<u64>,
+    /// Output frame width for /thumb (default 228). Cards request 320 for
+    /// spacious-density grids; clamped to sane bounds.
+    #[serde(default)]
+    w: Option<u32>,
     duration: Option<f64>,
     segment_sequence: Option<u32>,
     /// Keyframe alignment mode: "keyframe" (default, for seeks — discard P-frames
@@ -6331,7 +6335,9 @@ fn thumb_inflight() -> &'static StdMutex<std::collections::HashSet<i32>> {
 /// Server-side hover thumbnail for /remux-tier files (HEVC and anything else
 /// the client can't decode: no WebCodecs/MSE HEVC in stock WebView2).
 ///
-/// `GET /thumb/{folder}/{message}?token=..&t=SECONDS[&w=228]`
+/// `GET /thumb/{folder}/{message}?token=..&time=SECONDS[&duration=D][&w=228]`
+///
+/// NOTE: the seek-time param is `time` (Fmp4Query), NOT `t`.
 ///
 /// Decodes exactly ONE frame with ffmpeg `-ss T` BEFORE `-i`:
 ///   - Input is the local cache file when the byte region for T is already
@@ -7658,8 +7664,11 @@ async fn remux_hover_thumb(
     // Input: local cache file when the whole file is cached (cheapest),
     // otherwise our own /stream endpoint (Range-seekable; ffmpeg fetches only
     // moov + the GOP around t — works on completely unbuffered regions).
+    // max_bytes bounds the underlying /stream range (5MB) so an uncached MKV
+    // whose Cues live at EOF can't drag multi-MB tail reads into every frame
+    // request (the param exists end-to-end in /stream for exactly this).
     let mut input_source = format!(
-        "http://127.0.0.1:{}/stream/{}/{}?token={}&source_id=thumbnail",
+        "http://127.0.0.1:{}/stream/{}/{}?token={}&source_id=thumbnail&max_bytes=5242880",
         crate::STREAM_PORT, folder_id_str, message_id,
         query.token.as_deref().unwrap_or("")
     );
@@ -7680,7 +7689,9 @@ async fn remux_hover_thumb(
         Err(e) => return HttpResponse::InternalServerError().body(format!("ffmpeg unavailable: {}", e)),
     };
 
-    let width = 228u32; // matches THUMBNAIL_WIDTH in useThumbnailExtractor.ts
+    // Output width: default 228 (player seekbar parity), caller-requestable
+    // via &w= (cards use 320 for spacious density). Clamped [64, 1024].
+    let width = query.w.unwrap_or(228).clamp(64, 1024);
     let vf = if is_hdr {
         // Same verified chain as /remux transcode, then scale for the preview.
         format!("{},scale={}:-2", build_hdr_tonemap_vf("yuv420p"), width)

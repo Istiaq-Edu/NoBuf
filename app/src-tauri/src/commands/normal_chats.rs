@@ -711,6 +711,7 @@ pub async fn cmd_get_chat_files(
                     created_at: m.date.to_string(),
                     icon_type: "file".to_string(),
                     duration,
+                    thumb_available: crate::commands::video_thumb::has_any_thumb_raw(media),
                 });
                 count += 1;
             }

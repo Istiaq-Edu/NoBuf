@@ -449,10 +449,24 @@ pub async fn cmd_vault_change_passcode(
     Ok(state_response(&store, true))
 }
 
+/// Purge cached video thumbnails for every currently-hidden scope (folder,
+/// public channel, chat). Called from lock, hide, wipe_ids, and reset — a
+/// JPEG frame is content, so its disk lifetime must end when the scope goes
+/// hidden (or the ids die), not only at explicit lock.
+fn purge_hidden_video_thumbs(app: &AppHandle, store: &VaultStore) {
+    let mut hidden_peers: Vec<i64> = store.vaulted_folder_ids.clone();
+    hidden_peers.extend(store.vaulted_public_channel_ids.iter().copied());
+    hidden_peers.extend(store.vaulted_chat_ids.iter().copied());
+    crate::commands::video_thumb::purge_video_thumbs_for_peers(app, &hidden_peers);
+}
+
 #[tauri::command]
 pub async fn cmd_vault_lock(app: AppHandle) -> Result<VaultStateResponse, String> {
     set_unlocked(&app, false);
     let store = load_store(&app);
+    // Video-thumb hygiene (video_thumb spec §2.2e): a cached JPEG frame is
+    // content — strictly worse than the filename leak this vault guards.
+    purge_hidden_video_thumbs(&app, &store);
     Ok(state_response(&store, false))
 }
 
@@ -463,6 +477,9 @@ pub async fn cmd_vault_reset(app: AppHandle) -> Result<VaultStateResponse, Strin
     let lock = app.state::<VaultLock>();
     let _guard = lock.0.lock().map_err(|e| format!("Vault lock error: {}", e))?;
     let mut store = load_store(&app);
+    // Purge BEFORE the id lists die — after the clear, the hidden-peer set
+    // is forgotten and these thumbnails could never be prefix-purged again.
+    purge_hidden_video_thumbs(&app, &store);
     store.passcode_hash = None;
     store.salt = None;
     store.iterations = PBKDF2_ITERATIONS;
@@ -484,6 +501,8 @@ pub async fn cmd_vault_wipe_ids(app: AppHandle) -> Result<VaultStateResponse, St
     let lock = app.state::<VaultLock>();
     let _guard = lock.0.lock().map_err(|e| format!("Vault lock error: {}", e))?;
     let mut store = load_store(&app);
+    // Purge BEFORE the id lists die (see cmd_vault_reset).
+    purge_hidden_video_thumbs(&app, &store);
     store.vaulted_folder_ids.clear();
     store.vaulted_public_channel_ids.clear();
     store.vaulted_chat_ids.clear();

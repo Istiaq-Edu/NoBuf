@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cmd-get-video-thumb"
+description = "Enables the cmd_get_video_thumb command without any pre-configured scope."
+commands.allow = ["cmd_get_video_thumb"]
+
+[[permission]]
+identifier = "deny-cmd-get-video-thumb"
+description = "Denies the cmd_get_video_thumb command without any pre-configured scope."
+commands.deny = ["cmd_get_video_thumb"]
