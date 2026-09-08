@@ -66,10 +66,10 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
     // gets the capped in-place retry via tier-C.
     const onVideoThumbError = useCallback(() => {
         if (scrub.bucketIdx !== null) {
+            // Corrupt BUCKET frame: evict it — evictScrubBucket fires the
+            // scrub-reset trigger, which clears scrub.dataUrl so the
+            // display falls back to the (already-shown) static thumb.
             evictScrubBucket(fileFolderId(file, activeFolderId ?? null), file.id, scrub.bucketIdx);
-            // Fall back to the static thumb for now — the dim layer logic
-            // will re-show a bucket on the next mousemove if one is cached.
-            setVideoThumbShown(false);
             return;
         }
         retryThumbFromTierC(fileFolderId(file, activeFolderId ?? null), file.id);

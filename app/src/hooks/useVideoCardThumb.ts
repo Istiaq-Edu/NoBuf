@@ -56,12 +56,16 @@ export const SCRUB_MIN_DURATION_S = 10;
 /** Hard cap on bucket COUNT — clamping bucketSec alone gives ~1800 buckets
  * on a 2h movie (unbounded fetch cost); 48 is the spec's bound. */
 export const SCRUB_MAX_BUCKETS = 48;
-/** Per-card bucket store cap, FIFO (spec frontend-P2). */
+/** Per-card bucket store cap, FIFO (spec frontend-P2). Defensive: the
+ * 48-bucket COUNT cap already bounds distinct indices below this. */
 export const SCRUB_BUCKET_STORE_CAP = 64;
+/** Max CARDS holding bucket stores (P3-review: the outer map was unbounded
+ * — ~25-70MB retention across a 50-video scrub session). LRU-evicted. */
+export const SCRUB_BUCKET_STORE_CARD_CAP = 8;
 /** Scrub fetch definitive-failure cooldown (per-kind mark, spec edge 3). */
 export const SCRUB_FAIL_COOLDOWN_MS = 30_000;
-/** Scrub retryable (429/503/network) cooldown — a mousemove re-request
- * naturally retries, this just stops a tight error loop. */
+/** Scrub retryable (429/503/network) default cooldown — overridden by the
+ * server's Retry-After header when present (spec edge 2). */
 export const SCRUB_RETRY_COOLDOWN_MS = 1_000;
 
 // ─── Pure helpers (exported for unit tests — repo convention) ────────────
@@ -256,6 +260,8 @@ export function __resetThumbModuleForTests(): void {
     for (const timer of pendingScrubRetries.values()) clearTimeout(timer);
     pendingScrubRetries.clear();
     scrubAborters.clear();
+    for (const set of scrubResetTriggers.values()) set.clear();
+    scrubResetTriggers.clear();
 }
 
 function pumpQueue(): void {
@@ -296,7 +302,7 @@ export type TierCOutcome =
     | { kind: 'ok'; dataUrl: string }
     | { kind: 'busy' }       // playback abort/skip → requeue at once (slot-free)
     | { kind: 'defer'; dueAt: number } // pacing gate / drained budget → requeue at dueAt
-    | { kind: 'retryable' }  // 503/429/network → capped-backoff requeue
+    | { kind: 'retryable'; retryAfterMs?: number } // 503/429/network → capped-backoff requeue
     | { kind: 'failed' }     // 15s timeout / definitive HTTP error
     | { kind: 'cancelled' }; // external latest-wins abort (scrub superseded)
 
@@ -348,6 +354,17 @@ export function __seedTierCSpendForTests(bytes: number): void {
 export function __clearTierCGatesForTests(): void {
     lastTierCDispatch = 0;
     lastTierCCompletion = 0;
+}
+
+/** Test seam: seed the bucket store directly (drives FIFO/LRU eviction
+ * assertions without 65 real fetches). */
+export function __seedScrubBucketForTests(folderId: number | null, messageId: number, bucketIdx: number, dataUrl: string): void {
+    storeBucket(thumbKey(folderId, messageId), bucketIdx, dataUrl);
+}
+
+/** Test seam: number of cards holding bucket stores (LRU cap assertions). */
+export function __scrubStoreCardCountForTests(): number {
+    return scrubBuckets.size;
 }
 
 async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
@@ -414,8 +431,12 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
         if (resp.status === 503 || resp.status === 429) {
             // Retryable: server busy (per-message 429) or client offline —
             // reconnect/backoff requeues; never a session mark (spec edges
-            // 2 & 19).
-            outcome = { kind: 'retryable' };
+            // 2 & 19). Honor Retry-After when the server sent one.
+            const ra = resp.headers?.get?.('retry-after');
+            const raMs = ra != null && Number.isFinite(Number(ra)) && Number(ra) > 0
+                ? Math.min(Number(ra) * 1000, 60_000)
+                : undefined;
+            outcome = { kind: 'retryable', ...(raMs !== undefined ? { retryAfterMs: raMs } : {}) };
             return outcome;
         }
         if (!resp.ok) {
@@ -581,7 +602,8 @@ const retryTriggers = new Map<string, Set<() => void>>();
 const scrubBuckets = new Map<string, Map<number, string>>();
 /** Scrub cooldown marks: key → kind-of-fail until timestamp. Per-kind
  * (spec edge 3 / frontend-P2): definitive failures cool down 30s;
- * retryable (429/503/network) 1s. `undefined`/expired = no cooldown. */
+ * retryable (429/503/network) honor Retry-After (default 1s).
+ * `undefined`/expired = no cooldown. */
 const scrubCooldowns = new Map<string, { until: number; definitive: boolean }>();
 
 function bucketStore(key: string): Map<number, string> {
@@ -593,14 +615,33 @@ function bucketStore(key: string): Map<number, string> {
     return store;
 }
 
-/** Store a bucket frame, enforcing the per-card FIFO cap. */
+/** LRU touch: re-insert the card's entry at the MRU end of the outer map. */
+function touchScrubStore(key: string): void {
+    const s = scrubBuckets.get(key);
+    if (s) {
+        scrubBuckets.delete(key);
+        scrubBuckets.set(key, s);
+    }
+}
+
+/** Store a bucket frame, enforcing per-card FIFO and the cross-card
+ * LRU cap (P3-review: the outer map had no bound). */
 function storeBucket(key: string, idx: number, dataUrl: string): void {
     const store = bucketStore(key);
+    touchScrubStore(key);
     if (store.has(idx)) store.delete(idx);
     store.set(idx, dataUrl);
     while (store.size > SCRUB_BUCKET_STORE_CAP) {
         const oldest = store.keys().next().value as number;
         store.delete(oldest);
+    }
+    while (scrubBuckets.size > SCRUB_BUCKET_STORE_CARD_CAP) {
+        // Evict the least-recently-used CARD's store (map insertion order
+        // after touchScrubStore); never the key we just touched (it sits
+        // at the MRU end).
+        const lru = scrubBuckets.keys().next().value as string;
+        scrubBuckets.delete(lru);
+        scrubCooldowns.delete(lru);
     }
 }
 
@@ -747,6 +788,22 @@ const scrubAborters = new Map<string, AbortController>();
  * (per-instance nonce counters collide across cards). Cleared on
  * scrub-end/unmount so restores don't leave armed timers re-enqueueing. */
 const pendingScrubRetries = new Map<string, ReturnType<typeof setTimeout>>();
+/** Per-key callbacks resetting a mounted scrub hook's display to static
+ * (fired by evictScrubBucket on corrupt bucket frames). */
+const scrubResetTriggers = new Map<string, Set<() => void>>();
+
+function registerScrubReset(key: string, fn: () => void): () => void {
+    let set = scrubResetTriggers.get(key);
+    if (!set) {
+        set = new Set();
+        scrubResetTriggers.set(key, set);
+    }
+    set.add(fn);
+    return () => {
+        set!.delete(fn);
+        if (set!.size === 0) scrubResetTriggers.delete(key);
+    };
+}
 
 /** Abort + forget the in-flight scrub fetch for a key. */
 export function cancelScrubJob(folderId: number | null | undefined, messageId: number): void {
@@ -760,8 +817,8 @@ export function cancelScrubJob(folderId: number | null | undefined, messageId: n
 
 /**
  * Drop one bucket from the store (scrub img onError: corrupt JPEG frame —
- * refetching the same bucket would loop, so drop it and let the dim layer
- * or static thumb show instead).
+ * refetching the same bucket would loop, so drop it). Mounted scrub hooks
+ * for this key get their display reset to static via scrubResetTriggers.
  */
 export function evictScrubBucket(
     folderId: number | null | undefined,
@@ -770,6 +827,8 @@ export function evictScrubBucket(
 ): void {
     const key = thumbKey(folderId, messageId);
     scrubBuckets.get(key)?.delete(bucketIdx);
+    const set = scrubResetTriggers.get(key);
+    if (set) for (const fn of [...set]) fn();
 }
 
 /**
@@ -803,6 +862,17 @@ export function useVideoScrub(
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
     const fetchNonce = useRef(0);
 
+    // Corrupt-bucket reset registration: evictScrubBucket fires these so
+    // the display drops the broken frame instead of blanking the card.
+    useEffect(() => {
+        if (!enabled) return;
+        return registerScrubReset(key, () => {
+            fetchNonce.current++;
+            setHoverBucket(null);
+            setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
+        });
+    }, [key, enabled]);
+
     // Abort the in-flight scrub fetch + disarm defer-retry timers when the
     // card unmounts (spec §2.8: scrub abort on unmount).
     useEffect(() => {
@@ -818,29 +888,14 @@ export function useVideoScrub(
         };
     }, [key, folderId, file.id]);
 
-    // Cooldown-expiry watcher: clears the cooldown mark so a later mousemove
-    // retries instead of waiting for the next bucket change.
-    useEffect(() => {
-        if (!canScrub || hoverBucket === null) return;
-        const c = scrubCooldowns.get(key);
-        if (!c) return;
-        const remaining = c.until - Date.now();
-        if (remaining <= 0) {
-            scrubCooldowns.delete(key);
-            return;
-        }
-        const timer = setTimeout(() => scrubCooldowns.delete(key), remaining);
-        return () => clearTimeout(timer);
-    }, [canScrub, hoverBucket, key]);
+    // (No cooldown-expiry watcher effect — lazy expiry in
+    // scrubCooldownState() covers it, and an armed timer could delete a
+    // NEWER cooldown set mid-flight. P3-review NIT.)
 
     const requestBucket = useCallback((idx: number) => {
         const n = scrubBucketCount(file.duration);
         if (n <= 0) return;
         const duration = file.duration as number;
-
-        // Cooldown gate (per-kind, spec edge 3 / frontend-P2).
-        const cd = scrubCooldownState(key);
-        if (cd.active) return;
 
         // Latest-wins: supersede any in-flight scrub fetch for this card.
         cancelScrubJob(folderId, file.id);
@@ -850,7 +905,10 @@ export function useVideoScrub(
 
         // Dim-then-exact (spec §2.5): nearest cached bucket shows instantly
         // at 40% dim + blur while the exact bucket is pending; if the exact
-        // is already cached, show it un-dimmed immediately.
+        // is already cached, show it un-dimmed immediately. This display
+        // happens BEFORE the cooldown gate (P3-review: cached regions must
+        // stay scrubbable even while fetches for this card are in a failure
+        // cooldown — no dead scrub over cached content).
         const exact = scrubBuckets.get(key)?.get(idx);
         const near = nearestBucket(key, idx);
         if (exact !== undefined) {
@@ -862,6 +920,11 @@ export function useVideoScrub(
             }
         }
         if (exact !== undefined) return; // nothing to fetch
+
+        // Cooldown gate (per-kind, spec edge 3 / frontend-P2) — fetch-side
+        // only: cached buckets above display regardless of cooldown state.
+        const cd = scrubCooldownState(key);
+        if (cd.active) return;
 
         // Fetch the exact bucket through the unified pool (scrub mode).
         // Job key carries a nonce: the pool's key-dedupe would otherwise
@@ -914,9 +977,17 @@ export function useVideoScrub(
                     setHoverBucket(null);
                     return;
                 case 'retryable':
-                    scrubCooldowns.set(key, { until: Date.now() + SCRUB_RETRY_COOLDOWN_MS, definitive: false });
+                    // Restore static (P3-review: the dimmed wrong-position
+                    // frame must not stay stuck when the fetch gives up) and
+                    // cool down honoring the server's Retry-After.
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
+                    scrubCooldowns.set(key, {
+                        until: Date.now() + (outcome.retryAfterMs ?? SCRUB_RETRY_COOLDOWN_MS),
+                        definitive: false,
+                    });
                     return;
                 case 'failed':
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
                     scrubCooldowns.set(key, { until: Date.now() + SCRUB_FAIL_COOLDOWN_MS, definitive: true });
                     return;
                 case 'cancelled':
@@ -1051,7 +1122,7 @@ export function useVideoCardThumb(
                             return;
                         }
                         retryCounts.set(key, n);
-                        scheduleRequeue(key, TIER_C_RETRY_DELAY_MS, attempt);
+                        scheduleRequeue(key, outcome.retryAfterMs ?? TIER_C_RETRY_DELAY_MS, attempt);
                         settle({ status: 'generating' });
                         return;
                     }

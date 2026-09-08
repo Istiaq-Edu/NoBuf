@@ -18,16 +18,18 @@ import {
     scrubBucketCount,
     scrubBucketIndex,
     scrubBucketTime,
-    scrubBucketCount as nBuckets,
     SCRUB_MIN_DURATION_S,
     SCRUB_MAX_BUCKETS,
     SCRUB_BUCKET_STORE_CAP,
     __resetThumbModuleForTests,
     __resetTierCEnabledForTests,
     __clearTierCGatesForTests,
+    __seedScrubBucketForTests,
+    __scrubStoreCardCountForTests,
     useVideoScrub,
     evictScrubBucket,
 } from '../hooks/useVideoCardThumb';
+import { invoke } from '@tauri-apps/api/core';
 import type { TelegramFile } from '../types';
 
 /**
@@ -80,6 +82,13 @@ function stubFetchOk(bytes = 'bucket-frame') {
 function stubFetchStatus(status: number) {
     return vi.fn(async () => ({ ok: status < 400, status, blob: async () => new Blob() }));
 }
+
+const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
 
 beforeEach(() => {
     __resetThumbModuleForTests();
@@ -255,20 +264,21 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
 });
 
-    it('per-card bucket store caps at 64 FIFO', async () => {
-        // maxBuckets for 120s = 40 < 64 — use a 4h video for >64 buckets
-        // after the 48-count cap... the cap bounds requests, so drive the
-        // store directly via scrub moves on a 2h movie (48 buckets) + a
-        // re-fetch of bucket 0 after eviction... simpler: cap constant pin.
-        expect(SCRUB_BUCKET_STORE_CAP).toBe(64);
-        // Drive 65 store writes through 48 buckets + repeated swaps.
+    it('scrub mousemove storm over a 2h movie stays bucket-bounded (48 max)', async () => {
+        // Rapid full-card sweep (spec QA row 7): every mousemove quantizes
+        // to one of ≤48 buckets; store never exceeds the count cap.
         vi.stubGlobal('fetch', stubFetchOk('f'));
         const h = renderScrub(makeFile({ id: 9, duration: 7200 }), 100, true, true);
-        // 2h movie → 48 buckets; sweep all 48.
-        for (let i = 0; i < 48; i++) {
-            act(() => h.last().handlers.onMouseMove(((i + 0.5) / 48) * 300, 300));
+        let fetchCalls = 0;
+        for (let i = 0; i < 200; i++) {
+            const x = (i / 199) * 300; // sweep 0→300px
+            act(() => h.last().handlers.onMouseMove(x, 300));
         }
-        await vi.advanceTimersByTimeAsync(20_000); // let paced fetches finish
+        await vi.advanceTimersByTimeAsync(5_000);
+        fetchCalls = (vi.mocked(globalThis.fetch) as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+        // 48 distinct buckets max → at most 48 distinct fetch requests
+        // (plus retry re-dispatches) — bounded, not 200.
+        expect(fetchCalls).toBeLessThanOrEqual(60);
         h.unmount();
     });
 
@@ -288,28 +298,142 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
-    it('defer-retry re-enqueues through the unified pool, not directly (self-audit fix)', async () => {
-        // Two scrub requests both deferred by the 300ms floor: their retry
-        // timers must NOT call fetch directly — concurrency stays pool-
-        // capped. Track concurrent fetches via a hanging-stub and assert
-        // the cap holds across defer retries.
+    it('defer-retry re-enqueues through the unified pool, not directly (self-audit fix + P3-review test fix)', async () => {
+        // THREE cards: A's fetch hangs (slot 1); B and C both defer behind
+        // the 300ms floor and their retries re-dispatch. If retries bypass
+        // the pool (direct attempt()), B+C fetches + A's hanging fetch =
+        // 3 concurrent — the cap the mutant breaks. Pool-accounted retries
+        // hold ≤2 (B takes slot 2, C waits).
+        const gates = Array.from({ length: 6 }, () => deferred<void>());
         let active = 0;
         let maxActive = 0;
-        vi.stubGlobal('fetch', vi.fn(async () => {
-            active++;
-            maxActive = Math.max(maxActive, active);
-            await new Promise((r) => setTimeout(r, 30));
-            active--;
-            return { ok: true, status: 200, blob: async () => new Blob(['x'], { type: 'image/jpeg' }) };
+        let call = 0;
+        vi.stubGlobal('fetch', vi.fn(() => {
+            const myGate = gates[call++] ?? gates[gates.length - 1];
+            return (async () => {
+                active++;
+                maxActive = Math.max(maxActive, active);
+                await myGate.promise;
+                active--;
+                return { ok: true, status: 200, blob: async () => new Blob(['x'], { type: 'image/jpeg' }) };
+            })();
         }));
-        const hA = renderScrub(makeFile({ id: 11 }), 100, true, true);
-        const hB = renderScrub(makeFile({ id: 12 }), 100, true, true);
-        // First fetch dispatches; the second must defer behind the 300ms
-        // floor and its retry goes through the pool.
-        act(() => hA.last().handlers.onMouseMove(150, 300));
-        act(() => hB.last().handlers.onMouseMove(150, 300));
-        await vi.advanceTimersByTimeAsync(1_500);
-        expect(maxActive).toBeLessThanOrEqual(2); // pool cap held
-        hA.unmount(); hB.unmount();
+        const hs = [11, 12, 13].map((id) => renderScrub(makeFile({ id }), 100, true, true));
+        hs.forEach((h) => act(() => h.last().handlers.onMouseMove(150, 300)));
+        await vi.advanceTimersByTimeAsync(1_500); // defer-retries re-dispatch
+        // Cap holds: at most 2 fetches in flight at ANY moment.
+        expect(maxActive).toBeLessThanOrEqual(2);
+        gates.forEach((g) => g.resolve());
+        await vi.advanceTimersByTimeAsync(200);
+        hs.forEach((h) => h.unmount());
+    });
+
+    it('per-card bucket store FIFO-evicts at 64 (real eviction assertion)', async () => {
+        // Seed 70 distinct buckets for one card; only the newest 64 survive.
+        for (let i = 0; i < 70; i++) {
+            __seedScrubBucketForTests(100, 55, i, `data:image/jpeg;base64,B${i}`);
+        }
+        // Bucket 0-5 evicted (oldest); 6..69 remain.
+        const h = renderScrub(makeFile({ id: 55, duration: 7200 }), 100, true, true);
+        // Bucket 0 was evicted → requesting it must REFETCH (fetch fires).
+        const fetchMock = stubFetchOk('refetched');
+        vi.stubGlobal('fetch', fetchMock);
+        act(() => h.last().handlers.onMouseMove(((0 + 0.5) / 48) * 300, 300));
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled(), { timeout: 2000 });
+        h.unmount();
+    });
+
+    it('cross-card bucket store LRU-caps at 8 cards (P3-review P2)', () => {
+        // Seed buckets for 10 cards; only the last 8 survive.
+        for (let card = 0; card < 10; card++) {
+            __seedScrubBucketForTests(100, 600 + card, 0, `data:image/jpeg;base64,C${card}`);
+        }
+        expect(__scrubStoreCardCountForTests()).toBe(8);
+    });
+
+    it('corrupt bucket eviction resets the mounted display to static (no blank card)', async () => {
+        vi.stubGlobal('fetch', stubFetchOk('frame-A'));
+        const h = renderScrub(makeFile({ id: 61 }), 100, true, true);
+        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20 ok
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        // img onError → evictScrubBucket: display must clear to static.
+        evictScrubBucket(100, 61, 20);
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeNull());
+        h.unmount();
+    });
+});
+
+// ─── FileCard restore wiring (P3-review P2: zero coverage) ───────────────
+
+import { FileCard } from '../components/dashboard/FileCard';
+import { CacheSessionProvider } from '../context/CacheSessionContext';
+
+describe('FileCard scrub wiring (rendered component)', () => {
+    function renderCard() {
+        return render(
+            <CacheSessionProvider>
+                <FileCard
+                    file={makeFile({ id: 80, duration: 120 })}
+                    onDelete={() => {}}
+                    onDownload={() => {}}
+                    isSelected={false}
+                    activeFolderId={100}
+                />
+            </CacheSessionProvider>,
+        );
+    }
+
+    it('renders the static video thumb once generated', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,STATIC', source: 'stripped' };
+            }
+            return {};
+        });
+        const utils = renderCard();
+        const img = await waitFor(() => {
+            const el = utils.container.querySelector('img') as HTMLImageElement | null;
+            expect(el).toBeTruthy();
+            return el!;
+        });
+        expect(img.src).toBe('data:image/jpeg;base64,STATIC');
+        utils.unmount();
+    });
+
+    it('scrub display swaps the img src; mouseleave restores static (wiring pin)', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,STATIC', source: 'stripped' };
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchOk('bucket-frame'));
+        const utils = renderCard();
+        await waitFor(() => {
+            const el = utils.container.querySelector('img') as HTMLImageElement | null;
+            expect(el?.src).toBe('data:image/jpeg;base64,STATIC');
+        });
+        // Simulate hover-scrub: mousemove across the middle of the card.
+        const card = utils.container.querySelector('.group') as HTMLElement;
+        expect(card).toBeTruthy();
+        card.getBoundingClientRect = () => ({ left: 0, width: 300 }) as DOMRect;
+        act(() => {
+            card.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 150 }));
+        });
+        await waitFor(() => {
+            const el = utils.container.querySelector('img') as HTMLImageElement | null;
+            expect(el?.src).toBe('data:image/jpeg;base64,YnVja2V0LWZyYW1l');
+        });
+        // mouseleave restores static (real browsers fire mouseout →
+        // mouseleave; React's leave handling keys off mouseout).
+        act(() => {
+            card.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: null }));
+            card.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+        });
+        await waitFor(() => {
+            const el = utils.container.querySelector('img') as HTMLImageElement | null;
+            expect(el?.src).toBe('data:image/jpeg;base64,STATIC');
+        });
+        utils.unmount();
     });
 });
