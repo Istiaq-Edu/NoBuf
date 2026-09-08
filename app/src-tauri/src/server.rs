@@ -6323,6 +6323,19 @@ fn thumb_hdr_map() -> &'static StdMutex<HashMap<i32, bool>> {
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// Container-probed durations keyed by message_id — discovered by /thumb's
+/// ffprobe pass for files whose Telegram document lacks
+/// DocumentAttributeVideo (NoBuf's own uploader sends none, so the LISTING
+/// reports duration: null for every self-uploaded video). The frontend
+/// reads X-Video-Duration off the thumbnail response and fills the card's
+/// duration badge (and enables scrub, which gates on duration ≥ 10s).
+/// Probed once per message, then cached — a 48-bucket scrub sweep pays
+/// the probe exactly once.
+fn thumb_duration_map() -> &'static StdMutex<HashMap<i32, f64>> {
+    static MAP: std::sync::OnceLock<StdMutex<HashMap<i32, f64>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
 /// Per-message hover-thumbnail serialization + in-flight time markers.
 /// One ffmpeg per message at a time; a second hover while one is running
 /// returns 429 so the frontend retry loop (which polls desiredHoverTimeRef)
@@ -7684,6 +7697,39 @@ async fn remux_hover_thumb(
         .and_then(|m| m.get(&message_id).copied())
         .unwrap_or(false);
 
+    // Duration discovery (listing gap for self-uploaded videos): the file's
+    // Telegram document lacks DocumentAttributeVideo, so the LISTING said
+    // null and the frontend gated scrub off + showed no duration chip.
+    // ffprobe the container (bounded, non-fatal), cache per message, and
+    // surface the result on every thumbnail response via X-Video-Duration.
+    let discovered_duration: Option<f64> = {
+        let cached = thumb_duration_map().lock().ok()
+            .and_then(|m| m.get(&message_id).copied());
+        match cached {
+            Some(d) => Some(d),
+            None => {
+                let probed = if let Ok(ffprobe) = crate::ffmpeg_util::ensure_ffprobe() {
+                    run_stream_probe(
+                        &ffprobe,
+                        &input_source,
+                        "5M",       // moov/cues + a little payload
+                        "2000000",  // 2s analyze budget
+                        message_id,
+                    ).await.probed_duration
+                } else {
+                    0.0
+                };
+                // probed_duration is 0.0 on probe failure (the default).
+                let probed: Option<f64> = if probed > 1.0 { Some(probed) } else { None };
+                if let Some(d) = probed {
+                    thumb_duration_map().lock().ok().map(|mut m| m.insert(message_id, d));
+                    log::info!("[THUMB] msg {}: discovered duration {:.1}s (container probe)", message_id, d);
+                }
+                probed
+            }
+        }
+    };
+
     let ffmpeg_path = match crate::ffmpeg_util::ensure_ffmpeg() {
         Ok(p) => p,
         Err(e) => return HttpResponse::InternalServerError().body(format!("ffmpeg unavailable: {}", e)),
@@ -7742,10 +7788,20 @@ async fn remux_hover_thumb(
         message_id, t, output.stdout.len(), started.elapsed().as_secs_f32(), is_hdr,
         if input_source.starts_with("http") { "stream" } else { "cache" });
 
-    HttpResponse::Ok()
-        .insert_header(("Content-Type", "image/jpeg"))
-        .insert_header(("Cache-Control", "max-age=3600"))
-        .body(output.stdout)
+    // insert_header returns a borrowing CustomResponder; build the whole
+    // chain in one expression so the temporaries live to the return.
+    match discovered_duration {
+        Some(d) => HttpResponse::Ok()
+            .insert_header(("Content-Type", "image/jpeg"))
+            .insert_header(("Cache-Control", "max-age=3600"))
+            // Round to 3 decimals — header-safe, matches the time= precision.
+            .insert_header(("X-Video-Duration", format!("{:.3}", d)))
+            .body(output.stdout),
+        None => HttpResponse::Ok()
+            .insert_header(("Content-Type", "image/jpeg"))
+            .insert_header(("Cache-Control", "max-age=3600"))
+            .body(output.stdout),
+    }
 }
 
 fn configure_fmp4(

@@ -299,12 +299,34 @@ function enqueueGeneration(key: string, run: () => Promise<void>): boolean {
 // ─── Tier-C (/thumb HTTP) with outcome classification ────────────────────
 
 export type TierCOutcome =
-    | { kind: 'ok'; dataUrl: string }
+    | { kind: 'ok'; dataUrl: string; duration?: number }
     | { kind: 'busy' }       // playback abort/skip → requeue at once (slot-free)
     | { kind: 'defer'; dueAt: number } // pacing gate / drained budget → requeue at dueAt
     | { kind: 'retryable'; retryAfterMs?: number } // 503/429/network → capped-backoff requeue
     | { kind: 'failed' }     // 15s timeout / definitive HTTP error
     | { kind: 'cancelled' }; // external latest-wins abort (scrub superseded)
+
+// ─── Duration discovery (listing gap for self-uploaded videos) ───────────
+// NoBuf's uploader sends no DocumentAttributeVideo, so the LISTING reports
+// duration: null for every self-uploaded video. /thumb's ffprobe discovers
+// the container duration and returns it as X-Video-Duration; this cache
+// hands it to mounted cards (badge display + scrub enablement).
+
+/** Discovered durations keyed by composite thumbKey. */
+const discoveredDurations = new Map<string, number>();
+/** Subscribers notified when a duration lands (cards re-render the chip). */
+const durationSubscribers = new Map<string, Set<(d: number) => void>>();
+
+function publishDiscoveredDuration(key: string, d: number): void {
+    discoveredDurations.set(key, d);
+    const set = durationSubscribers.get(key);
+    if (set) for (const fn of [...set]) fn(d);
+}
+
+/** Look up a discovered duration (listing value may still win if larger). */
+export function discoveredDurationFor(folderId: number | null | undefined, messageId: number): number | undefined {
+    return discoveredDurations.get(thumbKey(folderId, messageId));
+}
 
 interface TierCContext {
     folderId: number | null;
@@ -451,6 +473,12 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
             return outcome;
         }
         tierCSpend.push([Date.now(), blob.size]);
+        // Duration discovery: /thumb ffprobes the container when the listing
+        // had no duration (self-uploaded files) and reports X-Video-Duration.
+        const durHdr = resp.headers?.get?.('x-video-duration');
+        const dur = durHdr != null && Number.isFinite(Number(durHdr)) && Number(durHdr) > 1.0
+            ? Number(durHdr)
+            : undefined;
         const dataUrl = await new Promise<string>((resolve, reject) => {
             const fr = new FileReader();
             fr.onload = () => resolve(fr.result as string);
@@ -472,7 +500,7 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
                 // Persistence is best-effort; the display dataUrl still works.
             }
         }
-        outcome = { kind: 'ok', dataUrl };
+        outcome = { kind: 'ok', dataUrl, ...(dur !== undefined ? { duration: dur } : {}) };
         return outcome;
     } catch {
         if (externallyCancelled) {
@@ -858,7 +886,26 @@ export function useVideoScrub(
 } {
     const folderId = fileFolderId(file, activeFolderId);
     const key = thumbKey(folderId, file.id);
-    const canScrub = enabled && staticReady && scrubBucketCount(file.duration) > 0;
+    // Duration discovery: when the listing had none (self-uploaded file),
+    // /thumb's probe may land one mid-session — subscribe so canScrub and
+    // the bucket math recompute reactively.
+    const [discoveredDuration, setDiscoveredDuration] = useState<number | undefined>(() => discoveredDurations.get(key));
+    useEffect(() => {
+        if (!enabled) return;
+        let set = durationSubscribers.get(key);
+        if (!set) {
+            set = new Set();
+            durationSubscribers.set(key, set);
+        }
+        const fn = (d: number) => setDiscoveredDuration(d);
+        set.add(fn);
+        return () => {
+            set!.delete(fn);
+            if (set!.size === 0) durationSubscribers.delete(key);
+        };
+    }, [key, enabled]);
+    const duration = file.duration ?? discoveredDuration;
+    const canScrub = enabled && staticReady && scrubBucketCount(duration) > 0;
 
     const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
     // Latest bucket the user is hovering (display source of truth).
@@ -896,9 +943,10 @@ export function useVideoScrub(
     // NEWER cooldown set mid-flight. P3-review NIT.)
 
     const requestBucket = useCallback((idx: number) => {
-        const n = scrubBucketCount(file.duration);
+        if (duration === undefined) return;
+        const n = scrubBucketCount(duration);
         if (n <= 0) return;
-        const duration = file.duration as number;
+        // `duration` here is the effective one (listing ?? discovered).
 
         // Latest-wins: supersede any in-flight scrub fetch for this card.
         cancelScrubJob(folderId, file.id);
@@ -963,6 +1011,13 @@ export function useVideoScrub(
                 case 'ok':
                     storeBucket(key, idx, outcome.dataUrl);
                     scrubCooldowns.delete(key);
+                    if (outcome.duration !== undefined) {
+                        // Only adopt when the listing had nothing better —
+                        // a real DocumentAttributeVideo duration wins.
+                        if (file.duration == null && discoveredDurations.get(key) == null) {
+                            publishDiscoveredDuration(key, outcome.duration);
+                        }
+                    }
                     setDisplay({ dataUrl: outcome.dataUrl, dimmed: false, bucketIdx: idx, pending: false });
                     return;
                 case 'defer': {
@@ -1005,13 +1060,14 @@ export function useVideoScrub(
             }
         };
         enqueueGeneration(scrubJobKey, attempt);
-    }, [key, folderId, file.id, file.duration]);
+    }, [key, folderId, file.id, duration]);
 
     const onMouseMove = useCallback((x: number, cardWidth: number) => {
         if (!canScrub) return;
         if (cardWidth <= 0) return;
-        const duration = file.duration as number;
-        // Card width = timeline: relative x → fractional → media time → bucket.
+        if (duration === undefined) return;
+        // Card width = timeline: relative x → fractional → media time → bucket
+        // (`duration` = effective listing ?? discovered).
         const frac = Math.min(Math.max(x / cardWidth, 0), 1);
         const t = frac * duration;
         const idx = scrubBucketIndex(duration, t);
@@ -1019,7 +1075,7 @@ export function useVideoScrub(
         // setState only when the index CHANGES (mousemove fires at input-
         // device frequency — this is the re-render gate).
         setHoverBucket((prev) => (prev === idx ? prev : idx));
-    }, [canScrub, file.duration]);
+    }, [canScrub, duration]);
 
     const onScrubEnd = useCallback(() => {
         // Restore-to-static (spec frontend-P1): mouseleave + dragend +
@@ -1052,6 +1108,10 @@ export function useVideoScrub(
 export interface VideoCardThumbState {
     status: ThumbStatus;
     dataUrl?: string;
+    /** Effective duration: the listing's, else the container-probed one
+     * discovered by /thumb's ffprobe (self-uploaded files have no
+     * DocumentAttributeVideo → listing says null). */
+    duration?: number;
 }
 
 interface VideoThumbResult {
@@ -1069,6 +1129,27 @@ export function useVideoCardThumb(
     const [state, setState] = useState<VideoCardThumbState>({ status: 'idle' });
     // Bumped by retryThumbFromTierC so an errored card regenerates in place.
     const [retryNonce, setRetryNonce] = useState(0);
+    // Discovered-duration adoption: when /thumb's ffprobe lands a duration
+    // for a listing-null file, re-render with it (badge + scrub unlock).
+    const [discoveredDuration, setDiscoveredDuration] = useState<number | undefined>(() => discoveredDurations.get(key));
+    useEffect(() => {
+        if (!enabled) return;
+        let set = durationSubscribers.get(key);
+        if (!set) {
+            set = new Set();
+            durationSubscribers.set(key, set);
+        }
+        const fn = (d: number) => setDiscoveredDuration(d);
+        set.add(fn);
+        return () => {
+            set!.delete(fn);
+            if (set!.size === 0) durationSubscribers.delete(key);
+        };
+    }, [key, enabled]);
+
+    // Effective duration: the listing's own value wins; discovered fills
+    // the null-listing gap (self-uploaded videos).
+    const effectiveDuration = file.duration ?? discoveredDuration;
 
     // Retry trigger registration: alive whenever the card is mounted, so a
     // corrupt-JPEG retry reaches this instance even from a failed state.
@@ -1089,6 +1170,28 @@ export function useVideoCardThumb(
         const cached = memCacheGet(key);
         if (cached !== undefined) {
             setState({ status: 'ready', dataUrl: cached });
+            // Duration bootstrap (listing gap): a cache-served card never
+            // touches /thumb, so a self-uploaded video would never learn
+            // its duration. Fire ONE background tier-C probe when the
+            // listing gave none and no discovery has landed yet — the
+            // fetch returns the container-probed duration via
+            // X-Video-Duration (and refreshes the disk thumb as a side
+            // effect). Skipped entirely when the duration is already known.
+            if (effectiveDuration === undefined) {
+                const probe = async (): Promise<void> => {
+                    const outcome = await fetchTierC({
+                        folderId,
+                        messageId: file.id,
+                        duration: undefined,
+                    });
+                    if (outcome.kind === 'ok' && outcome.duration !== undefined) {
+                        publishDiscoveredDuration(key, outcome.duration);
+                    }
+                    // Non-ok outcomes: silent — the chip stays hidden; a
+                    // remount retries after cooldowns naturally.
+                };
+                enqueueGeneration(`${key}#durprobe`, probe);
+            }
             return;
         }
         setState({ status: 'generating' });
@@ -1104,13 +1207,22 @@ export function useVideoCardThumb(
                 const outcome = await fetchTierC({
                     folderId,
                     messageId: file.id,
-                    duration: file.duration,
+                    // Effective duration: enables the backend's seek clamp
+                    // on repeat generations once a probe has landed one.
+                    duration: effectiveDuration,
                 });
                 switch (outcome.kind) {
                     case 'ok':
                         memCacheSet(key, outcome.dataUrl);
                         retryCounts.delete(key);
                         forceTierC.delete(key);
+                        if (outcome.duration !== undefined && file.duration == null) {
+                            // Listing had no duration (self-uploaded file):
+                            // adopt the container-probed one. The card's
+                            // duration-subscriber re-renders the chip and
+                            // scrub unlocks.
+                            publishDiscoveredDuration(key, outcome.duration);
+                        }
                         settle({ status: 'ready', dataUrl: outcome.dataUrl });
                         return;
                     case 'busy':
@@ -1202,5 +1314,5 @@ export function useVideoCardThumb(
         // retryNonce: regenerates in place after retryThumbFromTierC.
     }, [key, enabled, retryNonce, file.id, file.name, file.duration, folderId]);
 
-    return state;
+    return { ...state, ...(effectiveDuration !== undefined ? { duration: effectiveDuration } : {}) };
 }

@@ -223,8 +223,8 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                         <div className="flex-1 min-w-0 flex flex-col">
                             <span className="text-xs text-white/90 leading-tight line-clamp-2 break-all" title={file.name}>{file.name}</span>
                             <span className="text-[10px] font-mono text-white/75 mt-0.5 whitespace-nowrap">
-                                {file.duration != null && file.duration > 0
-                                    ? `${formatDuration(file.duration)} · ${file.sizeStr}`
+                                {(videoThumb.duration ?? file.duration) != null && (videoThumb.duration ?? file.duration)! > 0
+                                    ? `${formatDuration(videoThumb.duration ?? file.duration)} · ${file.sizeStr}`
                                     : file.sizeStr}
                             </span>
                         </div>
