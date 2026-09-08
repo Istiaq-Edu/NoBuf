@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isVideoFile } from '../utils';
@@ -49,6 +49,21 @@ export const TIER_C_MAX_RETRIES = 5;
 /** Memory LRU capacity (entries). */
 const THUMB_MEM_LRU_CAP = 200;
 
+// ─── Hover scrub tunables (spec §2.5 "Scrub", Phase 3) ───────────────────
+
+/** Min duration for hover-scrub; shorter videos keep the static thumb. */
+export const SCRUB_MIN_DURATION_S = 10;
+/** Hard cap on bucket COUNT — clamping bucketSec alone gives ~1800 buckets
+ * on a 2h movie (unbounded fetch cost); 48 is the spec's bound. */
+export const SCRUB_MAX_BUCKETS = 48;
+/** Per-card bucket store cap, FIFO (spec frontend-P2). */
+export const SCRUB_BUCKET_STORE_CAP = 64;
+/** Scrub fetch definitive-failure cooldown (per-kind mark, spec edge 3). */
+export const SCRUB_FAIL_COOLDOWN_MS = 30_000;
+/** Scrub retryable (429/503/network) cooldown — a mousemove re-request
+ * naturally retries, this just stops a tight error loop. */
+export const SCRUB_RETRY_COOLDOWN_MS = 1_000;
+
 // ─── Pure helpers (exported for unit tests — repo convention) ────────────
 
 /** Composite cache key: `{folderKey}:{messageId}`. */
@@ -84,6 +99,36 @@ export function staticThumbTime(duration: number | undefined | null): number {
     if (!duration || !Number.isFinite(duration) || duration <= 0) return 1;
     const t = duration * 0.1;
     return Math.min(Math.max(t, 1), Math.max(duration - 0.5, 0.5));
+}
+
+// ─── Scrub bucket math (pure, spec §2.5; unit-tested) ────────────────────
+
+/** Bucket width: clamp(duration/40, 0.75s, 4s) — targets ~40 buckets. */
+export function scrubBucketSec(duration: number): number {
+    if (!Number.isFinite(duration) || duration <= 0) return 4;
+    return Math.min(Math.max(duration / 40, 0.75), 4);
+}
+
+/** Bucket count: min(48, ceil(duration / bucketSec)); 0 = scrub disabled. */
+export function scrubBucketCount(duration: number | undefined | null): number {
+    if (!duration || !Number.isFinite(duration) || duration < SCRUB_MIN_DURATION_S) return 0;
+    return Math.min(SCRUB_MAX_BUCKETS, Math.ceil(duration / scrubBucketSec(duration)));
+}
+
+/** Quantize a media time to its bucket index; -1 when scrub is disabled. */
+export function scrubBucketIndex(duration: number, t: number): number {
+    const n = scrubBucketCount(duration);
+    if (n <= 0) return -1;
+    const clamped = Math.min(Math.max(t, 0), duration);
+    return Math.min(n - 1, Math.floor((clamped / duration) * n));
+}
+
+/** Media time at the CENTER of bucket `idx` (the frame /thumb seeks to). */
+export function scrubBucketTime(duration: number, idx: number): number {
+    const n = scrubBucketCount(duration);
+    if (n <= 0) return 1;
+    const i = Math.min(Math.max(idx, 0), n - 1);
+    return ((i + 0.5) / n) * duration;
 }
 
 // ─── Module-level state (survives card unmount — virtualizer-safe) ───────
@@ -206,6 +251,8 @@ export function __resetThumbModuleForTests(): void {
     inflightTierC.clear();
     for (const set of retryTriggers.values()) set.clear();
     retryTriggers.clear();
+    scrubBuckets.clear();
+    scrubCooldowns.clear();
 }
 
 function pumpQueue(): void {
@@ -247,12 +294,20 @@ export type TierCOutcome =
     | { kind: 'busy' }       // playback abort/skip → requeue at once (slot-free)
     | { kind: 'defer'; dueAt: number } // pacing gate / drained budget → requeue at dueAt
     | { kind: 'retryable' }  // 503/429/network → capped-backoff requeue
-    | { kind: 'failed' };    // 15s timeout / definitive HTTP error
+    | { kind: 'failed' }     // 15s timeout / definitive HTTP error
+    | { kind: 'cancelled' }; // external latest-wins abort (scrub superseded)
 
 interface TierCContext {
     folderId: number | null;
     messageId: number;
     duration?: number | null;
+    /** Explicit seek time (scrub buckets); default = staticThumbTime. */
+    seekTime?: number;
+    /** Latest-wins cancellation (scrub): aborts the fetch when fired. */
+    externalSignal?: AbortSignal;
+    /** Scrub pacing: 300ms dispatch floor only, no 1.5s completion gap
+     * (spec §2.5 — the scrub floor is the global initiation interval). */
+    scrub?: boolean;
 }
 
 let cachedTierCEnabled: boolean | null = null;
@@ -306,12 +361,16 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
 
     // Pacing gate: checked BEFORE the sync dispatch span so a deferred job
     // releases its pool slot instead of sleeping inside it (P2-review).
-    const gateAt = tierCGateOpenAt();
+    // Scrub fetches pay the 300ms floor only — no 1.5s completion gap
+    // (spec §2.5: the scrub floor IS the global initiation interval).
+    const gateAt = ctx.scrub
+        ? lastTierCDispatch + THUMB_FETCH_MIN_INTERVAL_MS
+        : tierCGateOpenAt();
     if (gateAt > Date.now()) return { kind: 'defer', dueAt: gateAt };
     if (playbackBusy) return { kind: 'busy' };
 
     const folderParam = ctx.folderId != null ? String(ctx.folderId) : 'home';
-    const t = staticThumbTime(ctx.duration);
+    const t = ctx.seekTime != null ? ctx.seekTime : staticThumbTime(ctx.duration);
     const dur = ctx.duration && Number.isFinite(ctx.duration) && ctx.duration > 0
         ? `&duration=${ctx.duration}` : '';
     const url = `${info.base_url}/thumb/${folderParam}/${ctx.messageId}` +
@@ -321,12 +380,28 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
     const aborter = () => controller.abort();
     inflightTierC.add(aborter);
     const timeout = setTimeout(() => controller.abort(), 15_000);
+    // Latest-wins external abort (scrub supersede): route into the same
+    // controller so a bucket swap cancels the stale fetch mid-flight.
+    let externallyCancelled = false;
+    const onExternal = () => {
+        externallyCancelled = true;
+        controller.abort();
+    };
+    if (ctx.externalSignal) {
+        if (ctx.externalSignal.aborted) {
+            inflightTierC.delete(aborter);
+            clearTimeout(timeout);
+            return { kind: 'cancelled' };
+        }
+        ctx.externalSignal.addEventListener('abort', onExternal);
+    }
     // Sync span — busy recheck + dispatch stamp + fetch initiation, no
     // awaits: two slots can never pass the gate in the same tick (the
     // busy-flip race window and the same-ms dispatch collision both close).
     if (playbackBusy) {
         inflightTierC.delete(aborter);
         clearTimeout(timeout);
+        if (ctx.externalSignal) ctx.externalSignal.removeEventListener('abort', onExternal);
         return { kind: 'busy' };
     }
     lastTierCDispatch = Date.now();
@@ -358,20 +433,30 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
             fr.onerror = () => reject(fr.error);
             fr.readAsDataURL(blob);
         });
-        // Persist via the backend command (atomic write + prune).
-        try {
-            const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-            await invoke('cmd_cache_video_thumb', {
-                messageId: ctx.messageId,
-                folderId: ctx.folderId,
-                jpegB64: b64,
-            });
-        } catch {
-            // Persistence is best-effort; the display dataUrl still works.
+        // Persist via the backend command (atomic write + prune). Scrub
+        // frames are NOT persisted — only the static thumb owns the disk
+        // file; buckets live in the per-card store.
+        if (!ctx.scrub) {
+            try {
+                const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+                await invoke('cmd_cache_video_thumb', {
+                    messageId: ctx.messageId,
+                    folderId: ctx.folderId,
+                    jpegB64: b64,
+                });
+            } catch {
+                // Persistence is best-effort; the display dataUrl still works.
+            }
         }
         outcome = { kind: 'ok', dataUrl };
         return outcome;
     } catch {
+        if (externallyCancelled) {
+            // Superseded by a newer bucket request — neither failure nor
+            // busy; the caller already moved on.
+            outcome = { kind: 'cancelled' };
+            return outcome;
+        }
         if (controller.signal.aborted && playbackBusy) {
             // Aborted by the playback sweep — not a failure of the file.
             outcome = { kind: 'busy' };
@@ -388,9 +473,10 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
     } finally {
         inflightTierC.delete(aborter);
         clearTimeout(timeout);
-        // Pacing gap applies after real completions only — a busy-abort
-        // never completed, so the resumed job isn't punished with +1.5s.
-        if (outcome?.kind !== 'busy') {
+        if (ctx.externalSignal) ctx.externalSignal.removeEventListener('abort', onExternal);
+        // Pacing gap applies after real completions only — a busy/cancelled
+        // abort never completed, so the next dispatch isn't punished.
+        if (outcome?.kind !== 'busy' && outcome?.kind !== 'cancelled') {
             lastTierCCompletion = Date.now();
         }
     }
@@ -431,6 +517,12 @@ export function ensureDocListener(): void {
         for (const key of [...failedKeys]) {
             if (key.startsWith(prefix)) failedKeys.delete(key);
         }
+        for (const key of [...scrubBuckets.keys()]) {
+            if (key.startsWith(prefix)) scrubBuckets.delete(key);
+        }
+        for (const key of [...scrubCooldowns.keys()]) {
+            if (key.startsWith(prefix)) scrubCooldowns.delete(key);
+        }
     }).catch(() => {
         // Non-Tauri env (tests): allow re-attach on next call.
         docListenerAttached = false;
@@ -449,6 +541,12 @@ export function __invalidateFolderForTests(folderId: number | null | undefined):
     for (const key of [...failedKeys]) {
         if (key.startsWith(prefix)) failedKeys.delete(key);
     }
+    for (const key of [...scrubBuckets.keys()]) {
+        if (key.startsWith(prefix)) scrubBuckets.delete(key);
+    }
+    for (const key of [...scrubCooldowns.keys()]) {
+        if (key.startsWith(prefix)) scrubCooldowns.delete(key);
+    }
 }
 
 /**
@@ -461,12 +559,77 @@ export function evictThumbKey(folderId: number | null | undefined, messageId: nu
     thumbMemCache.delete(key);
     failedKeys.delete(key);
     noneKeys.delete(key);
+    scrubBuckets.delete(key);
+    scrubCooldowns.delete(key);
 }
 
 // ─── Corrupt-JPEG in-place retry (spec edge 5: evict, one retry, tier-C) ─
 
 /** Per-key callbacks fired by retryThumbFromTierC to remounted hooks. */
 const retryTriggers = new Map<string, Set<() => void>>();
+
+// ─── Per-card scrub bucket store (spec §2.5, frontend-P2) ────────────────
+// Keyed by composite thumbKey — the keying invariant applies here too.
+// Insertion-ordered Map = FIFO: cap enforced by deleting the OLDEST key.
+// Survives card unmount (virtualizer remounts reuse buckets), wiped on
+// documents-changed(folder) — buckets are content just like the static
+// thumb.
+
+const scrubBuckets = new Map<string, Map<number, string>>();
+/** Scrub cooldown marks: key → kind-of-fail until timestamp. Per-kind
+ * (spec edge 3 / frontend-P2): definitive failures cool down 30s;
+ * retryable (429/503/network) 1s. `undefined`/expired = no cooldown. */
+const scrubCooldowns = new Map<string, { until: number; definitive: boolean }>();
+
+function bucketStore(key: string): Map<number, string> {
+    let store = scrubBuckets.get(key);
+    if (!store) {
+        store = new Map();
+        scrubBuckets.set(key, store);
+    }
+    return store;
+}
+
+/** Store a bucket frame, enforcing the per-card FIFO cap. */
+function storeBucket(key: string, idx: number, dataUrl: string): void {
+    const store = bucketStore(key);
+    if (store.has(idx)) store.delete(idx);
+    store.set(idx, dataUrl);
+    while (store.size > SCRUB_BUCKET_STORE_CAP) {
+        const oldest = store.keys().next().value as number;
+        store.delete(oldest);
+    }
+}
+
+/** Nearest cached bucket to `idx` (dim-then-exact's dim source); the exact
+ * bucket itself is returned unchanged. -1 when the store is empty. */
+function nearestBucket(key: string, idx: number): number {
+    const store = scrubBuckets.get(key);
+    if (!store || store.size === 0) return -1;
+    if (store.has(idx)) return idx;
+    // Map preserves insertion order, NOT numeric order — scan for nearest.
+    let best = -1;
+    let bestDist = Infinity;
+    for (const b of store.keys()) {
+        const d = Math.abs(b - idx);
+        if (d < bestDist) {
+            bestDist = d;
+            best = b;
+        }
+    }
+    return best;
+}
+
+/** Is scrub currently in cooldown for this key (and of which kind)? */
+function scrubCooldownState(key: string): { active: boolean; definitive: boolean } {
+    const c = scrubCooldowns.get(key);
+    if (!c) return { active: false, definitive: false };
+    if (Date.now() >= c.until) {
+        scrubCooldowns.delete(key);
+        return { active: false, definitive: false };
+    }
+    return { active: true, definitive: c.definitive };
+}
 
 function registerRetryTrigger(key: string, fn: () => void): () => void {
     let set = retryTriggers.get(key);
@@ -562,7 +725,217 @@ function publishSettle(key: string, state: VideoCardThumbState): void {
     // (unsubscribe deletes the last one out), bounded by mounted cards.
 }
 
-// ─── The hook ─────────────────────────────────────────────────────────────
+// ─── The scrub hook (spec §2.5 "Scrub", Phase 3) ──────────────────────────
+
+export interface ScrubDisplayState {
+    /** null = show the static thumbnail (restored). */
+    dataUrl: string | null;
+    /** True while showing the DIMMED nearest bucket awaiting the exact. */
+    dimmed: boolean;
+    /** Bucket index of the currently displayed frame (evict target for
+     * img onError); null when showing the static thumb. */
+    bucketIdx: number | null;
+}
+
+/** Scrub fetch aborters per card-key (latest-wins: a new bucket request
+ * aborts the previous). Cleaned on unmount/restore. */
+const scrubAborters = new Map<string, AbortController>();
+
+/** Abort + forget the in-flight scrub fetch for a key. */
+export function cancelScrubJob(folderId: number | null | undefined, messageId: number): void {
+    const key = thumbKey(folderId, messageId);
+    const ctl = scrubAborters.get(key);
+    if (ctl) {
+        ctl.abort();
+        scrubAborters.delete(key);
+    }
+}
+
+/**
+ * Drop one bucket from the store (scrub img onError: corrupt JPEG frame —
+ * refetching the same bucket would loop, so drop it and let the dim layer
+ * or static thumb show instead).
+ */
+export function evictScrubBucket(
+    folderId: number | null | undefined,
+    messageId: number,
+    bucketIdx: number,
+): void {
+    const key = thumbKey(folderId, messageId);
+    scrubBuckets.get(key)?.delete(bucketIdx);
+}
+
+/**
+ * Hover mouse-scrub for one video card (spec §2.5, Phase 3).
+ *
+ * `onMouseMove(x, cardWidth)`: x is the pointer position RELATIVE to the
+ * card (caller computes clientX − rect.left); quantize to a bucket, display
+ * nearest cached bucket dimmed (if any), fetch the exact bucket via tier-C
+ * scrub mode (300ms floor, latest-wins abort, no disk write).
+ * `onScrubEnd()`: restore-to-static (mouseleave + dragend + pointerdown).
+ * Cooldowns per kind; playback pause applies.
+ */
+export function useVideoScrub(
+    file: TelegramFile,
+    activeFolderId: number | null,
+    enabled: boolean,
+    staticReady: boolean,
+): {
+    scrub: ScrubDisplayState;
+    handlers: {
+        onMouseMove: (x: number, cardWidth: number) => void;
+        onScrubEnd: () => void;
+    };
+} {
+    const folderId = fileFolderId(file, activeFolderId);
+    const key = thumbKey(folderId, file.id);
+    const canScrub = enabled && staticReady && scrubBucketCount(file.duration) > 0;
+
+    const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null });
+    // Latest bucket the user is hovering (display source of truth).
+    const [hoverBucket, setHoverBucket] = useState<number | null>(null);
+    const fetchNonce = useRef(0);
+
+    // Abort the in-flight scrub fetch when the card unmounts (spec §2.8:
+    // scrub abort on unmount).
+    useEffect(() => {
+        return () => {
+            cancelScrubJob(folderId, file.id);
+        };
+    }, [folderId, file.id]);
+
+    // Cooldown-expiry watcher: clears the cooldown mark so a later mousemove
+    // retries instead of waiting for the next bucket change.
+    useEffect(() => {
+        if (!canScrub || hoverBucket === null) return;
+        const c = scrubCooldowns.get(key);
+        if (!c) return;
+        const remaining = c.until - Date.now();
+        if (remaining <= 0) {
+            scrubCooldowns.delete(key);
+            return;
+        }
+        const timer = setTimeout(() => scrubCooldowns.delete(key), remaining);
+        return () => clearTimeout(timer);
+    }, [canScrub, hoverBucket, key]);
+
+    const requestBucket = useCallback((idx: number) => {
+        const n = scrubBucketCount(file.duration);
+        if (n <= 0) return;
+        const duration = file.duration as number;
+
+        // Cooldown gate (per-kind, spec edge 3 / frontend-P2).
+        const cd = scrubCooldownState(key);
+        if (cd.active) return;
+
+        // Latest-wins: supersede any in-flight scrub fetch for this card.
+        cancelScrubJob(folderId, file.id);
+        const ctl = new AbortController();
+        scrubAborters.set(key, ctl);
+        const nonce = ++fetchNonce.current;
+
+        // Dim-then-exact (spec §2.5): nearest cached bucket shows instantly
+        // at 40% dim + blur while the exact bucket is pending; if the exact
+        // is already cached, show it un-dimmed immediately.
+        const exact = scrubBuckets.get(key)?.get(idx);
+        const near = nearestBucket(key, idx);
+        if (exact !== undefined) {
+            setDisplay({ dataUrl: exact, dimmed: false, bucketIdx: idx });
+        } else if (near >= 0) {
+            const nearUrl = scrubBuckets.get(key)?.get(near);
+            if (nearUrl !== undefined) {
+                setDisplay({ dataUrl: nearUrl, dimmed: true, bucketIdx: near });
+            }
+        }
+        if (exact !== undefined) return; // nothing to fetch
+
+        // Fetch the exact bucket through the unified pool (scrub mode).
+        // Job key carries a nonce: the pool's key-dedupe would otherwise
+        // drop this request while a sibling job (static generation or an
+        // aborted prior bucket for the same card) is still in flight.
+        const scrubJobKey = `${key}#s${idx}#${nonce}`;
+        // Prune superseded scrub jobs still QUEUED for this card (latest-
+        // wins; in-flight ones settle via their aborted signal).
+        for (let i = genQueue.length - 1; i >= 0; i--) {
+            if (genQueue[i].key.startsWith(`${key}#s`)) genQueue.splice(i, 1);
+        }
+        const attempt = async (): Promise<void> => {
+            const outcome = await fetchTierC({
+                folderId,
+                messageId: file.id,
+                duration,
+                seekTime: scrubBucketTime(duration, idx),
+                externalSignal: ctl.signal,
+                scrub: true,
+            });
+            // Stale response: a newer bucket request or scrub-end superseded
+            // this one — apply nothing.
+            if (nonce !== fetchNonce.current) return;
+            if (ctl.signal.aborted) return;
+            switch (outcome.kind) {
+                case 'ok':
+                    storeBucket(key, idx, outcome.dataUrl);
+                    scrubCooldowns.delete(key);
+                    setDisplay({ dataUrl: outcome.dataUrl, dimmed: false, bucketIdx: idx });
+                    return;
+                case 'defer':
+                    // Pacing floor not met yet — retry shortly (slot-free).
+                    setTimeout(() => {
+                        if (nonce === fetchNonce.current && !ctl.signal.aborted) attempt();
+                    }, Math.max(50, outcome.dueAt - Date.now()));
+                    return;
+                case 'busy':
+                    // Playback started mid-scrub — yield the display back to
+                    // the static thumb (spec §0 "Yield to playback").
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
+                    setHoverBucket(null);
+                    return;
+                case 'retryable':
+                    scrubCooldowns.set(key, { until: Date.now() + SCRUB_RETRY_COOLDOWN_MS, definitive: false });
+                    return;
+                case 'failed':
+                    scrubCooldowns.set(key, { until: Date.now() + SCRUB_FAIL_COOLDOWN_MS, definitive: true });
+                    return;
+                case 'cancelled':
+                    return; // superseded by a newer request
+            }
+        };
+        enqueueGeneration(scrubJobKey, attempt);
+    }, [key, folderId, file.id, file.duration]);
+
+    const onMouseMove = useCallback((x: number, cardWidth: number) => {
+        if (!canScrub) return;
+        if (cardWidth <= 0) return;
+        const duration = file.duration as number;
+        // Card width = timeline: relative x → fractional → media time → bucket.
+        const frac = Math.min(Math.max(x / cardWidth, 0), 1);
+        const t = frac * duration;
+        const idx = scrubBucketIndex(duration, t);
+        if (idx < 0) return;
+        // setState only when the index CHANGES (mousemove fires at input-
+        // device frequency — this is the re-render gate).
+        setHoverBucket((prev) => (prev === idx ? prev : idx));
+    }, [canScrub, file.duration]);
+
+    const onScrubEnd = useCallback(() => {
+        // Restore-to-static (spec frontend-P1): mouseleave + dragend +
+        // pointerdown all route here.
+        fetchNonce.current++;
+        cancelScrubJob(folderId, file.id);
+        setHoverBucket(null);
+        setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
+    }, [folderId, file.id]);
+
+    // Hover-bucket effect: fetch the bucket whenever it changes (and once
+    // on scrub start when the first mousemove lands).
+    useEffect(() => {
+        if (!canScrub || hoverBucket === null) return;
+        requestBucket(hoverBucket);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hoverBucket, canScrub]);
+
+    return { scrub: display, handlers: { onMouseMove, onScrubEnd } };
+}
 
 export interface VideoCardThumbState {
     status: ThumbStatus;

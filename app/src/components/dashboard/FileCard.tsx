@@ -1,12 +1,12 @@
 ﻿import { motion } from 'framer-motion';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Folder, Trash2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { TelegramFile } from '../../types';
 import { FileTypeIcon } from '../FileTypeIcon';
 import { useCacheSession } from '../../context/CacheSessionContext';
 import { isVideoFile } from '../../utils';
-import { useVideoCardThumb, retryThumbFromTierC, fileFolderId } from '../../hooks/useVideoCardThumb';
+import { useVideoCardThumb, retryThumbFromTierC, fileFolderId, useVideoScrub, evictScrubBucket } from '../../hooks/useVideoCardThumb';
 
 interface FileCardProps {
     file: TelegramFile;
@@ -46,13 +46,35 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
     // takes over only for videos (images never set the video hook's state).
     const videoThumbUrl = isVideo && videoThumb.status === 'ready' ? videoThumb.dataUrl : null;
     const [videoThumbShown, setVideoThumbShown] = useState(false);
-    // Corrupt-JPEG in-place retry (spec edge 5: evict → one retry → tier-C).
-    // Keyed by the file's SOURCE peer (fileFolderId), matching the hook —
-    // bare activeFolderId would miss search-view keys (folder_id ≠ view).
+    // Hover-scrub (spec §2.5, Phase 3): active only when the static thumb is
+    // ready (buckets build on top of it; scrub of a generating card would
+    // collide with its own generation fetches).
+    const { scrub, handlers: scrubHandlers } = useVideoScrub(
+        file,
+        activeFolderId ?? null,
+        isVideo,
+        videoThumb.status === 'ready',
+    );
+    // Display source: scrub frame > static video thumb (scrub.dataUrl null
+    // = restored/on leave).
+    const displaySrc = scrub.dataUrl ?? videoThumbUrl;
+    const cardRef = useRef<HTMLDivElement | null>(null);
+    // Corrupt-JPEG handling (spec edge 5). Keyed by the file's SOURCE peer
+    // (fileFolderId), matching the hook — bare activeFolderId would miss
+    // search-view keys (folder_id ≠ view). A corrupt SCRUB bucket just drops
+    // that bucket (display falls back to static); a corrupt STATIC thumb
+    // gets the capped in-place retry via tier-C.
     const onVideoThumbError = useCallback(() => {
+        if (scrub.bucketIdx !== null) {
+            evictScrubBucket(fileFolderId(file, activeFolderId ?? null), file.id, scrub.bucketIdx);
+            // Fall back to the static thumb for now — the dim layer logic
+            // will re-show a bucket on the next mousemove if one is cached.
+            setVideoThumbShown(false);
+            return;
+        }
         retryThumbFromTierC(fileFolderId(file, activeFolderId ?? null), file.id);
         setVideoThumbShown(false);
-    }, [activeFolderId, file]);
+    }, [activeFolderId, file, scrub.bucketIdx]);
 
     // Lazy load thumbnail for image files
     useEffect(() => {
@@ -106,6 +128,7 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
             }}
         >
             <motion.div
+                ref={cardRef}
                 layout
                 layoutId={`file-${file.id}`}
                 transition={{ layout: { duration: 0.22, ease: [0.22, 1, 0.36, 1] } }}
@@ -116,9 +139,18 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     e.dataTransfer.effectAllowed = 'move';
                 }}
                 onDragEnd={() => {
+                    scrubHandlers.onScrubEnd();
                     if (onDragEnd) onDragEnd();
                 }}
                 whileHover={{ y: -4 }}
+                onMouseMove={(e: React.MouseEvent) => {
+                    if (!isVideo) return;
+                    const rect = cardRef.current?.getBoundingClientRect();
+                    if (!rect) return;
+                    scrubHandlers.onMouseMove(e.clientX - rect.left, rect.width);
+                }}
+                onMouseLeave={scrubHandlers.onScrubEnd}
+                onPointerDown={scrubHandlers.onScrubEnd}
                 className={`group cursor-pointer bg-nobuf-surface rounded-xl overflow-hidden border hover:shadow-[0_4px_20px_rgba(0,0,0,0.2)] transition-all relative
                 ${isSelected ? 'border-nobuf-primary bg-nobuf-primary/5 ring-1 ring-nobuf-primary' : 'border-nobuf-border hover:border-nobuf-primary/50'}
                 ${isDragOver ? 'ring-2 ring-nobuf-primary bg-nobuf-primary/20 scale-105' : ''}`}
@@ -135,13 +167,17 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                         {/* Gradient overlay for text readability */}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
                     </div>
-                ) : videoThumbUrl ? (
+                ) : displaySrc ? (
                     <div className="absolute inset-0">
                         <img
-                            src={videoThumbUrl}
+                            src={displaySrc}
                             alt={file.name}
                             className="w-full h-full object-cover"
-                            style={{ opacity: videoThumbShown ? 1 : 0, transition: 'opacity 150ms ease-in' }}
+                            style={{
+                                opacity: videoThumbShown ? (scrub.dimmed ? 0.4 : 1) : 0,
+                                filter: scrub.dimmed ? 'blur(2px)' : undefined,
+                                transition: 'opacity 150ms ease-in, filter 150ms ease-in',
+                            }}
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
