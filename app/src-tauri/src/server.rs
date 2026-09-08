@@ -6335,6 +6335,10 @@ fn thumb_duration_map() -> &'static StdMutex<HashMap<i32, f64>> {
     static MAP: std::sync::OnceLock<StdMutex<HashMap<i32, f64>>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
 }
+// NOTE: thumb_duration_map above is DEPRECATED — superseded by the
+// persisted store in commands::video_thumb (durations.json, composite
+// {folder_key}:{message_id} keys). It remains for the /thumb header path
+// until that call site migrates below.
 
 /// Per-message hover-thumbnail serialization + in-flight time markers.
 /// One ffmpeg per message at a time; a second hover while one is running
@@ -7658,8 +7662,14 @@ async fn video_duration_probe(
         }
     };
 
-    // Cached first (shared with /thumb).
-    if let Some(d) = thumb_duration_map().lock().ok().and_then(|m| m.get(&message_id).copied()) {
+    // Cached first (persisted store — survives restarts, keyed by
+    // (folder, message) so cross-peer collisions can't contaminate).
+    let folder_id_num: Option<i64> = if folder_id_str == "me" || folder_id_str == "home" || folder_id_str == "null" {
+        None
+    } else {
+        folder_id_str.parse::<i64>().ok()
+    };
+    if let Some(d) = crate::commands::video_thumb::cached_duration(folder_id_num, message_id) {
         return HttpResponse::Ok()
             .insert_header(("Cache-Control", "max-age=3600"))
             .insert_header(("X-Video-Duration", format!("{:.3}", d)))
@@ -7693,7 +7703,7 @@ async fn video_duration_probe(
         message_id,
     ).await.probed_duration;
     if probed > 1.0 {
-        thumb_duration_map().lock().ok().map(|mut m| m.insert(message_id, probed));
+        crate::commands::video_thumb::store_duration_global(folder_id_num, message_id, probed);
         log::info!("[DURATION] msg {}: probed {:.1}s", message_id, probed);
         HttpResponse::Ok()
             .insert_header(("Cache-Control", "max-age=3600"))
@@ -7786,11 +7796,16 @@ async fn remux_hover_thumb(
     // Duration discovery (listing gap for self-uploaded videos): the file's
     // Telegram document lacks DocumentAttributeVideo, so the LISTING said
     // null and the frontend gated scrub off + showed no duration chip.
-    // ffprobe the container (bounded, non-fatal), cache per message, and
-    // surface the result on every thumbnail response via X-Video-Duration.
+    // ffprobe the container (bounded, non-fatal), cache per message (the
+    // PERSISTED store — durations.json), and surface the result on every
+    // thumbnail response via X-Video-Duration.
+    let folder_id_num: Option<i64> = if folder_id_str == "me" || folder_id_str == "home" || folder_id_str == "null" {
+        None
+    } else {
+        folder_id_str.parse::<i64>().ok()
+    };
     let discovered_duration: Option<f64> = {
-        let cached = thumb_duration_map().lock().ok()
-            .and_then(|m| m.get(&message_id).copied());
+        let cached = crate::commands::video_thumb::cached_duration(folder_id_num, message_id);
         match cached {
             Some(d) => Some(d),
             None => {
@@ -7808,7 +7823,7 @@ async fn remux_hover_thumb(
                 // probed_duration is 0.0 on probe failure (the default).
                 let probed: Option<f64> = if probed > 1.0 { Some(probed) } else { None };
                 if let Some(d) = probed {
-                    thumb_duration_map().lock().ok().map(|mut m| m.insert(message_id, d));
+                    crate::commands::video_thumb::store_duration_global(folder_id_num, message_id, d);
                     log::info!("[THUMB] msg {}: discovered duration {:.1}s (container probe)", message_id, d);
                 }
                 probed

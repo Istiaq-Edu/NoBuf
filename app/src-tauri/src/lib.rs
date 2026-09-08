@@ -440,6 +440,11 @@ pub fn run() {
             // Arc so the daily cap counts stream-direct drops alongside every
             // other transfer (the managed copy is a fresh, unused instance).
             let app_handle_for_server = app.handle().clone();
+            // Duration persistence needs the AppHandle in the actix workers
+            // (same process-global pattern as upload_drop) + the persisted
+            // durations.json loaded before the first request reads it.
+            commands::video_thumb::set_duration_app_handle(app_handle_for_server.clone());
+            commands::video_thumb::load_durations(&app_handle_for_server);
             // BandwidthManager is now Clone (stats behind Arc) — the actix server
             // gets its own handle to the SAME shared stats, so stream-direct drops
             // count toward the daily cap alongside every other transfer.

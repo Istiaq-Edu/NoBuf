@@ -24,6 +24,8 @@ use crate::TelegramState;
 use crate::bandwidth::BandwidthManager;
 use crate::commands::utils::resolve_peer;
 use crate::commands::vault;
+use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
 
 /// LRU bounds for the video-thumb disk cache (prune_preview_cache shape).
 const VIDEO_THUMB_MAX_FILES: usize = 1000;
@@ -59,6 +61,111 @@ pub fn video_thumb_filename(folder_id: Option<i64>, message_id: i32) -> String {
         .map(|id| id.to_string())
         .unwrap_or_else(|| "home".to_string());
     format!("{}_{}.jpg", folder_key, message_id)
+}
+
+// ─── Persisted duration store ─────────────────────────────────────────────
+// Discovered durations (self-uploaded videos lack DocumentAttributeVideo,
+// so the Telegram listing reports null) survive restarts via a sidecar
+// JSON in the same app_cache_dir. Keyed "{folder_key}:{message_id}" —
+// message ids are unique per peer only (the same collision class the
+// thumb filenames guard against; the old server.rs in-memory map keyed
+// bare message_id and could cross-contaminate peers).
+
+/// In-memory mirror of durations.json: composite key → seconds.
+static DURATION_CACHE: std::sync::OnceLock<StdMutex<HashMap<String, f64>>> = std::sync::OnceLock::new();
+/// Process-global AppHandle for the actix server thread (no Tauri context
+/// there) — set once at startup, same pattern as upload_drop::UploadDeps.
+static DURATION_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// Set the global AppHandle used by server.rs duration persistence (call
+/// once at startup, before the streaming server starts).
+pub fn set_duration_app_handle(app: tauri::AppHandle) {
+    let _ = DURATION_APP.set(app);
+}
+
+fn duration_app() -> Option<&'static tauri::AppHandle> {
+    DURATION_APP.get()
+}
+
+fn duration_cache() -> &'static StdMutex<HashMap<String, f64>> {
+    DURATION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn duration_key(folder_id: Option<i64>, message_id: i32) -> String {
+    let folder_key = folder_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "home".to_string());
+    format!("{}:{}", folder_key, message_id)
+}
+
+fn durations_json_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(video_thumb_dir(app)?.join("durations.json"))
+}
+
+/// Load durations.json into the in-memory map (once per process; missing
+/// or malformed file = empty map, never an error).
+pub fn load_durations(app: &tauri::AppHandle) {
+    let Ok(path) = durations_json_path(app) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(map) = serde_json::from_str::<HashMap<String, f64>>(&text) else {
+        let _ = std::fs::remove_file(&path); // corrupt — start fresh
+        return;
+    };
+    let mut cache = duration_cache().lock().unwrap();
+    if cache.is_empty() {
+        *cache = map;
+    }
+}
+
+/// Look up a cached duration (None when unknown or not yet loaded).
+pub fn cached_duration(folder_id: Option<i64>, message_id: i32) -> Option<f64> {
+    duration_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&duration_key(folder_id, message_id)).copied())
+}
+
+/// Record a discovered duration and persist (best-effort, atomic write).
+pub fn store_duration(app: &tauri::AppHandle, folder_id: Option<i64>, message_id: i32, seconds: f64) {
+    let key = duration_key(folder_id, message_id);
+    {
+        let mut cache = duration_cache().lock().unwrap();
+        if cache.get(&key).copied() == Some(seconds) {
+            return; // already recorded — skip the disk write
+        }
+        cache.insert(key, seconds);
+    }
+    let Ok(dir) = video_thumb_dir(app) else { return };
+    persist_durations(&dir);
+}
+
+/// Write the duration snapshot to `dir/durations.json` (atomic tmp+rename;
+/// testable without an AppHandle).
+fn persist_durations(dir: &std::path::Path) {
+    let map: HashMap<String, f64> = duration_cache().lock().unwrap().clone();
+    let tmp = dir.join("durations.json.tmp");
+    if let Ok(text) = serde_json::to_string(&map) {
+        if std::fs::write(&tmp, text).is_ok() {
+            let dest = dir.join("durations.json");
+            let _ = std::fs::remove_file(&dest);
+            let _ = std::fs::rename(&tmp, &dest);
+        }
+    }
+}
+
+/// Server-thread variant: persist via the global AppHandle (no Tauri
+/// context in the actix handlers). No-op when the handle was never set.
+pub fn store_duration_global(folder_id: Option<i64>, message_id: i32, seconds: f64) {
+    if let Some(app) = duration_app() {
+        store_duration(app, folder_id, message_id, seconds);
+    } else {
+        // Still update the in-memory map — the session cache works even
+        // when persistence is unavailable.
+        duration_cache()
+            .lock()
+            .unwrap()
+            .insert(duration_key(folder_id, message_id), seconds);
+    }
 }
 
 /// Full cache path for a message.
@@ -846,6 +953,37 @@ mod tests {
         std::fs::write(dir.join("keep.txt"), b"not a thumb").unwrap();
         prune_video_thumb_cache_with(&dir, 0, 0);
         assert!(dir.join("keep.txt").exists(), "non-jpg files must not be evicted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_store_isolates_peers_and_persists() {
+        // Cross-peer isolation: same message id, different folders — the OLD
+        // in-memory map (bare message_id) would collide here.
+        store_duration_global(Some(100), 451, 463.5);
+        store_duration_global(Some(200), 451, 12.25);
+        store_duration_global(None, 451, 7.0);
+
+        assert_eq!(cached_duration(Some(100), 451), Some(463.5));
+        assert_eq!(cached_duration(Some(200), 451), Some(12.25));
+        assert_eq!(cached_duration(None, 451), Some(7.0));
+        assert_eq!(cached_duration(Some(999), 451), None);
+
+        // Key format: composite {folder}:{message} with the home sentinel.
+        let k = duration_key(Some(100), 451);
+        assert_eq!(k, "100:451");
+        assert_eq!(duration_key(None, 451), "home:451");
+
+        // The persist core round-trips through JSON (no AppHandle needed).
+        let dir = std::env::temp_dir().join(format!("dur-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        persist_durations(&dir);
+        let text = std::fs::read_to_string(dir.join("durations.json")).unwrap();
+        let parsed: std::collections::HashMap<String, f64> = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.get("100:451"), Some(&463.5));
+        assert_eq!(parsed.get("200:451"), Some(&12.25));
+        assert_eq!(parsed.get("home:451"), Some(&7.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

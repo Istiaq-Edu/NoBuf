@@ -1955,7 +1955,11 @@ pub async fn cmd_get_files(
                 _ => ("Unknown".to_string(), 0, None, None, None),
             };
             files.push(FileMetadata {
-                id: msg.id() as i64, folder_id, name, size: size as u64, mime_type: mime, file_ext: ext, created_at: msg.date().to_string(), icon_type: "file".into(), duration,
+                id: msg.id() as i64, folder_id, name, size: size as u64, mime_type: mime, file_ext: ext, created_at: msg.date().to_string(), icon_type: "file".into(),
+                // Persisted duration fills the listing gap for self-uploaded
+                // videos (no DocumentAttributeVideo): the card gets its
+                // duration chip + scrub on FIRST render, no probe round-trip.
+                duration: duration.or_else(|| crate::commands::video_thumb::cached_duration(folder_id, msg.id() as i32)),
                 thumb_available: crate::commands::video_thumb::has_any_thumb(&doc),
             });
         }
@@ -2033,7 +2037,8 @@ pub async fn cmd_search_global(
                     files.push(FileMetadata {
                         id: m.id as i64, folder_id, name, size,
                         mime_type: Some(mime), file_ext: ext,
-                        created_at: m.date.to_string(), icon_type: "file".into(), duration,
+                        created_at: m.date.to_string(), icon_type: "file".into(),
+                        duration: duration.or_else(|| crate::commands::video_thumb::cached_duration(folder_id, m.id as i32)),
                         thumb_available: crate::commands::video_thumb::has_thumbs_on_doc(&doc),
                     });
                 }
