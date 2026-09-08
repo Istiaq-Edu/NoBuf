@@ -455,11 +455,25 @@ describe('FileCard video top bar (Phase 4)', () => {
         );
     }
 
-    it('renders the top bar with icon, name, duration and size; no bottom overlay', async () => {
+    it('renders the top bar with icon, name, duration and size in the THUMB state; no bottom overlay', async () => {
+        // Explicit mocks (P4-review: this test previously inherited the
+        // scrub-wiring describe's invoke implementation — coverage was
+        // accidental and reorder-sensitive).
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,STATIC', source: 'stripped' };
+            }
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchStatus(502)); // no scrub frames needed
         const utils = renderVideoCard(65);
+        // Thumb state: the video img is present.
+        await waitFor(() => {
+            expect(utils.container.querySelector('img')).toBeTruthy();
+        });
         // Top bar present with the name and formatted duration + size.
         const bar = await waitFor(() => {
-            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            const el = utils.container.querySelector('[data-testid="video-top-bar"]') as HTMLElement | null;
             expect(el).toBeTruthy();
             return el!;
         });
@@ -482,7 +496,7 @@ describe('FileCard video top bar (Phase 4)', () => {
         vi.stubGlobal('fetch', stubFetchStatus(502));
         const utils = renderVideoCard(7325);
         const bar = await waitFor(() => {
-            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            const el = utils.container.querySelector('[data-testid="video-top-bar"]') as HTMLElement | null;
             expect(el).toBeTruthy();
             return el!;
         });
@@ -512,7 +526,7 @@ describe('FileCard video top bar (Phase 4)', () => {
         await waitFor(() => {
             expect(utils.container.querySelector('img')).toBeTruthy();
         });
-        expect(utils.container.querySelector('[class*="backdrop-blur"]')).toBeNull();
+        expect(utils.container.querySelector('[data-testid="video-top-bar"]')).toBeNull();
         expect(utils.container.querySelectorAll('h3').length).toBe(1);
         utils.unmount();
     });
@@ -520,7 +534,7 @@ describe('FileCard video top bar (Phase 4)', () => {
     it('video cards without duration show size only (no dangling separator)', async () => {
         const utils = renderVideoCard(undefined);
         const bar = await waitFor(() => {
-            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            const el = utils.container.querySelector('[data-testid="video-top-bar"]') as HTMLElement | null;
             expect(el).toBeTruthy();
             return el!;
         });
@@ -532,7 +546,7 @@ describe('FileCard video top bar (Phase 4)', () => {
     it('zero-duration videos show size only (no concatenated "0:001 KB")', async () => {
         const utils = renderVideoCard(0);
         const bar = await waitFor(() => {
-            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            const el = utils.container.querySelector('[data-testid="video-top-bar"]') as HTMLElement | null;
             expect(el).toBeTruthy();
             return el!;
         });

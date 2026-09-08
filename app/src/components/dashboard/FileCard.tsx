@@ -197,15 +197,16 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     </div>
                 )}
 
-                {/* Video top bar (spec §2.6.2): translucent dark strip in
-                    BOTH icon and thumb states (else generating cards lose
-                    the filename). pl-9 clears the z-10 checkmark (top-2
-                    left-2); pr-20 clears hover actions (top-2 right-2). */}
+                {/* Video top bar (spec §2.6.2, P4-review: pr-16 + shrinkable
+                    metadata — pr-20 + a nowrap metadata span overflowed
+                    140/200px cards and rendered under the hover buttons).
+                    pl-9 clears the z-10 checkmark (8..28px from left);
+                    pr-16 clears the hover actions (8..52px from right). */}
                 {isVideo && (
-                    <div className="absolute top-0 left-0 right-0 z-[5] flex items-center gap-1.5 pl-9 pr-20 px-3 pt-2 pb-1.5 bg-black/45 backdrop-blur-[2px] pointer-events-none">
+                    <div data-testid="video-top-bar" className="absolute top-0 left-0 right-0 z-[5] flex items-center gap-1.5 pl-9 pr-16 px-3 pt-2 pb-1.5 bg-black/60 backdrop-blur-[2px] pointer-events-none">
                         <FileTypeIcon filename={file.name} size="sm" />
-                        <span className="text-xs text-white/90 truncate" title={file.name}>{file.name}</span>
-                        <span className="ml-auto text-[10px] font-mono text-white/75 whitespace-nowrap">
+                        <span className="text-xs text-white/90 truncate min-w-0" title={file.name}>{file.name}</span>
+                        <span className="ml-auto text-[10px] font-mono text-white/75 whitespace-nowrap min-w-0 truncate">
                             {file.duration != null && file.duration > 0
                                 ? `${formatDuration(file.duration)} · ${file.sizeStr}`
                                 : file.sizeStr}
