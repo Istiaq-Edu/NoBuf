@@ -206,8 +206,9 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                         <FileTypeIcon filename={file.name} size="sm" />
                         <span className="text-xs text-white/90 truncate" title={file.name}>{file.name}</span>
                         <span className="ml-auto text-[10px] font-mono text-white/75 whitespace-nowrap">
-                            {formatDuration(file.duration)}
-                            {file.duration ? ' · ' : ''}{file.sizeStr}
+                            {file.duration != null && file.duration > 0
+                                ? `${formatDuration(file.duration)} · ${file.sizeStr}`
+                                : file.sizeStr}
                         </span>
                     </div>
                 )}

@@ -528,4 +528,16 @@ describe('FileCard video top bar (Phase 4)', () => {
         expect(bar.textContent).not.toContain('·');
         utils.unmount();
     });
+
+    it('zero-duration videos show size only (no concatenated "0:001 KB")', async () => {
+        const utils = renderVideoCard(0);
+        const bar = await waitFor(() => {
+            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            expect(el).toBeTruthy();
+            return el!;
+        });
+        expect(bar.textContent).toContain('1 KB');
+        expect(bar.textContent).not.toContain('0:00');
+        utils.unmount();
+    });
 });
