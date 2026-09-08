@@ -337,22 +337,47 @@ describe('StrictMode double-mount (fire-and-forget dedupe)', () => {
 
 // ─── Class 4: failure/none/vault semantics ────────────────────────────────
 
-describe('failure semantics (spec §2.5)', () => {
-    it('caches terminal failures for the session (no re-probe on remount)', async () => {
+describe('failure semantics (spec §2.5 + recovery ladder)', () => {
+    it('a definitive 502 enters the recovery ladder (generating, retried) — not instant session-death', async () => {
         let invokeCount = 0;
         vi.mocked(invoke).mockImplementation(async (cmd: string) => {
             if (cmd === 'cmd_get_video_thumb') invokeCount++;
             return { data_url: null, source: 'none' };
         });
-        // tier-B none → tier-C: stub a definitive 502 (no frame).
         vi.stubGlobal('fetch', stubFetchStatus(502));
+        // Fake timers from the START — the 30s recovery timer must arm under
+        // the same clock it fires on (arming real→firing fake orphans it).
+        vi.useFakeTimers({ shouldAdvanceTime: true });
         const h = renderHook(makeFile({ id: 30 }), 100, true);
+        // First failure → recovery ladder arms: the card stays generating
+        // (30s backoff pending), NOT failed-for-session.
+        await vi.waitFor(() => expect(h.lastState().status).toBe('generating'));
+        await vi.advanceTimersByTimeAsync(31_000);
+        await vi.waitFor(() => expect(invokeCount).toBeGreaterThanOrEqual(2));
+        vi.useRealTimers();
+        h.unmount();
+    });
+
+    it('after 3 failed recovery attempts the card settles to failed (session mark)', async () => {
+        let invokeCount = 0;
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') invokeCount++;
+            return { data_url: null, source: 'none' };
+        });
+        vi.stubGlobal('fetch', stubFetchStatus(502));
+        const h = renderHook(makeFile({ id: 31 }), 100, true);
+        // 30s + 60s + 120s recovery ladder, all failing.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        await vi.advanceTimersByTimeAsync(215_000);
+        vi.useRealTimers();
         await vi.waitFor(() => expect(h.lastState().status).toBe('failed'));
         h.unmount();
-        const h2 = renderHook(makeFile({ id: 30 }), 100, true);
-        await new Promise((r) => setTimeout(r, 30));
-        expect(h2.lastState().status).toBe('failed'); // session cache answered
-        expect(invokeCount).toBe(1);
+        // Session mark answers remounts without new generation.
+        const before = invokeCount;
+        const h2 = renderHook(makeFile({ id: 31 }), 100, true);
+        await new Promise((r) => setTimeout(r, 40));
+        expect(h2.lastState().status).toBe('failed');
+        expect(invokeCount).toBe(before);
         h2.unmount();
     });
 

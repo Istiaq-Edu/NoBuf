@@ -150,6 +150,10 @@ const failedKeys = new Set<string>();
 const forceTierC = new Set<string>();
 /** Retryable-failure attempt counts (503/429/network), capped. */
 const retryCounts = new Map<string, number>();
+/** Recovery-ladder attempts for definitive tier-C failures (30s/60s/120s
+ * backoff, 3 attempts — user QA: first-time fetch failures used to be
+ * session-permanent). */
+const failRecoveryCounts = new Map<string, number>();
 
 /** Playback-busy signal, flipped by Dashboard (spec frontend-P1). */
 let playbackBusy = false;
@@ -243,6 +247,10 @@ export function __resetThumbModuleForTests(): void {
     failedKeys.clear();
     forceTierC.clear();
     retryCounts.clear();
+    failRecoveryCounts.clear();
+    durationProbeInflight.clear();
+    durationProbeRetries.clear();
+    durationProbeDead.clear();
     genQueue.length = 0;
     genActive = 0;
     inflightGenKeys.clear();
@@ -326,6 +334,92 @@ function publishDiscoveredDuration(key: string, d: number): void {
 /** Look up a discovered duration (listing value may still win if larger). */
 export function discoveredDurationFor(folderId: number | null | undefined, messageId: number): number | undefined {
     return discoveredDurations.get(thumbKey(folderId, messageId));
+}
+
+// ─── Dedicated /duration probe (decoupled from thumbnails) ───────────────
+// GET /duration/{folder}/{message} — backend ffprobes the container header
+// (2MB budget) and shares its cache with /thumb. This path has its OWN
+// retry ladder and failure marks: a thumbnail failure (pacing, timeout,
+// definitive 502) never blocks or poisons duration discovery, and vice
+// versa. Runs through the unified pool (≤2 concurrent) like everything
+// else, but outside tier-C's pacing/budget gates — the probe is a
+// sub-second header read.
+
+/** Keys with a duration probe in flight or scheduled (dedupe). */
+const durationProbeInflight = new Set<string>();
+/** Probe retry attempts per key (10s/20s/40s backoff, 3 attempts). */
+const durationProbeRetries = new Map<string, number>();
+/** Keys that gave up (404 = container has no duration — permanent; or 3
+ * transport failures). Remounts re-arm ONLY via documents-changed. */
+const durationProbeDead = new Set<string>();
+
+async function fetchDuration(folderId: number | null, messageId: number): Promise<'ok' | 'retry' | 'dead'> {
+    try {
+        const info = await getStreamInfo();
+        if (info.alive === false) return 'retry';
+        const folderParam = folderId != null ? String(folderId) : 'home';
+        const url = `${info.base_url}/duration/${folderParam}/${messageId}?token=${encodeURIComponent(info.token)}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10_000);
+        try {
+            const resp = await fetch(url, { signal: controller.signal });
+            if (resp.ok) {
+                const hdr = resp.headers?.get?.('x-video-duration');
+                const body = await resp.text();
+                const raw = hdr ?? body;
+                const d = Number(raw);
+                if (Number.isFinite(d) && d > 1.0) {
+                    publishDiscoveredDuration(thumbKey(folderId, messageId), d);
+                    return 'ok';
+                }
+                return 'dead'; // 200 but no usable value — treat as none
+            }
+            if (resp.status === 404) return 'dead'; // container has no duration
+            return 'retry'; // 5xx/429 — transport trouble
+        } finally {
+            clearTimeout(timeout);
+        }
+    } catch {
+        return 'retry';
+    }
+}
+
+/** Queue a duration probe for a key (deduped; own retry ladder). */
+function enqueueDurationProbe(folderId: number | null, messageId: number): void {
+    const key = thumbKey(folderId, messageId);
+    if (discoveredDurations.has(key)) return;         // already known
+    if (durationProbeDead.has(key)) return;           // gave up / no duration
+    if (durationProbeInflight.has(key)) return;       // already scheduled
+    durationProbeInflight.add(key);
+
+    const run = async (): Promise<void> => {
+        const outcome = await fetchDuration(folderId, messageId);
+        if (outcome === 'ok') {
+            durationProbeRetries.delete(key);
+            durationProbeInflight.delete(key);
+            return;
+        }
+        if (outcome === 'dead') {
+            durationProbeDead.add(key);
+            durationProbeInflight.delete(key);
+            return;
+        }
+        // 'retry': bounded backoff ladder (10s, 20s, 40s), then give up
+        // for the session (a remount after documents-changed re-arms).
+        const n = (durationProbeRetries.get(key) ?? 0) + 1;
+        if (n > 3) {
+            durationProbeRetries.delete(key);
+            durationProbeDead.add(key);
+            durationProbeInflight.delete(key);
+            return;
+        }
+        durationProbeRetries.set(key, n);
+        setTimeout(() => {
+            if (durationProbeDead.has(key)) { durationProbeInflight.delete(key); return; }
+            enqueueGeneration(`${key}#durp${n}`, run);
+        }, 10_000 * Math.pow(2, n - 1));
+    };
+    enqueueGeneration(`${key}#durp0`, run);
 }
 
 interface TierCContext {
@@ -574,6 +668,9 @@ export function ensureDocListener(): void {
         }
         for (const key of [...scrubCooldowns.keys()]) {
             if (key.startsWith(prefix)) scrubCooldowns.delete(key);
+        }
+        for (const key of [...durationProbeDead.keys()]) {
+            if (key.startsWith(prefix)) durationProbeDead.delete(key);
         }
     }).catch(() => {
         // Non-Tauri env (tests): allow re-attach on next call.
@@ -1165,6 +1262,11 @@ export function useVideoCardThumb(
         // Failure/vault caches are session-scoped.
         if (failedKeys.has(key) || noneKeys.has(key)) {
             setState({ status: failedKeys.has(key) ? 'failed' : 'none' });
+            // Even a failed thumb can still learn its duration — the probe
+            // path is independent of thumbnail generation entirely.
+            if (effectiveDuration === undefined) {
+                enqueueDurationProbe(folderId, file.id);
+            }
             return;
         }
         const cached = memCacheGet(key);
@@ -1172,30 +1274,23 @@ export function useVideoCardThumb(
             setState({ status: 'ready', dataUrl: cached });
             // Duration bootstrap (listing gap): a cache-served card never
             // touches /thumb, so a self-uploaded video would never learn
-            // its duration. Fire ONE background tier-C probe when the
-            // listing gave none and no discovery has landed yet — the
-            // fetch returns the container-probed duration via
-            // X-Video-Duration (and refreshes the disk thumb as a side
-            // effect). Skipped entirely when the duration is already known.
+            // its duration. Fire the DEDICATED /duration probe (cheap
+            // ffprobe header read — decoupled from thumbnail generation,
+            // pacing, and its failure marks) when the listing gave none
+            // and no discovery has landed yet.
             if (effectiveDuration === undefined) {
-                const probe = async (): Promise<void> => {
-                    const outcome = await fetchTierC({
-                        folderId,
-                        messageId: file.id,
-                        duration: undefined,
-                    });
-                    if (outcome.kind === 'ok' && outcome.duration !== undefined) {
-                        publishDiscoveredDuration(key, outcome.duration);
-                    }
-                    // Non-ok outcomes: silent — the chip stays hidden; a
-                    // remount retries after cooldowns naturally.
-                };
-                enqueueGeneration(`${key}#durprobe`, probe);
+                enqueueDurationProbe(folderId, file.id);
             }
             return;
         }
         setState({ status: 'generating' });
         ensureDocListener();
+        // Duration probe runs on the DEDICATED path for first-time videos
+        // too (not only cache-served cards): a thumbnail failure must not
+        // strand the duration chip (user QA).
+        if (effectiveDuration === undefined) {
+            enqueueDurationProbe(folderId, file.id);
+        }
 
         // The full generation attempt, re-runnable: deferrals (pacing,
         // budget, playback, retryable 503/429) re-schedule THIS closure
@@ -1216,6 +1311,7 @@ export function useVideoCardThumb(
                         memCacheSet(key, outcome.dataUrl);
                         retryCounts.delete(key);
                         forceTierC.delete(key);
+                        failRecoveryCounts.delete(key);
                         if (outcome.duration !== undefined && file.duration == null) {
                             // Listing had no duration (self-uploaded file):
                             // adopt the container-probed one. The card's
@@ -1248,10 +1344,26 @@ export function useVideoCardThumb(
                         settle({ status: 'generating' });
                         return;
                     }
-                    case 'failed':
-                        failedKeys.add(key);
-                        settle({ status: 'failed' });
+                    case 'failed': {
+                        // Recovery ladder (user QA: a first-time fetch failure
+                        // was session-permanent — no retries). Definitive
+                        // failures now retry on a bounded backoff schedule
+                        // (30s, 60s, 120s); only after 3 failed recovery
+                        // attempts does the card settle to 'failed' for the
+                        // session. A remount re-arms the ladder.
+                        const n = (failRecoveryCounts.get(key) ?? 0) + 1;
+                        if (n > 3) {
+                            failRecoveryCounts.delete(key);
+                            failedKeys.add(key);
+                            settle({ status: 'failed' });
+                            return;
+                        }
+                        failRecoveryCounts.set(key, n);
+                        const delayMs = 30_000 * Math.pow(2, n - 1); // 30s, 60s, 120s
+                        scheduleRequeue(key, delayMs, attempt);
+                        settle({ status: 'generating' });
                         return;
+                    }
                 }
             };
 

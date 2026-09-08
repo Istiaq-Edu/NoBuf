@@ -7620,6 +7620,92 @@ async fn subtitles_font(
         .body(bytes)
 }
 
+/// Duration-only probe: `GET /duration/{folder}/{message}?token=..`
+///
+/// Cheaper than /thumb (ffprobe reads only the container header — no
+/// ffmpeg seek, no JPEG encode) and decoupled from thumbnail generation:
+/// the card's duration chip can fill in even when thumbnail fetching is
+/// failing/pacing, and a first-time thumb failure no longer strands the
+/// duration. Results are shared with /thumb via thumb_duration_map, so
+/// each message is probed at most once per session regardless of which
+/// endpoint asked first.
+#[get("/duration/{folder_id}/{message_id}")]
+async fn video_duration_probe(
+    path: web::Path<(String, i32)>,
+    query: web::Query<Fmp4Query>,
+    data: web::Data<Arc<TelegramState>>,
+    token_data: web::Data<StreamTokenData>,
+    cache: web::Data<Option<StreamCacheManager>>,
+) -> impl Responder {
+    let (folder_id_str, message_id) = path.into_inner();
+
+    let sq = StreamQuery {
+        token: query.token.clone(), cached_only: None, cached_prefix: None, duration: None,
+        source_id: None, remux_seek: None, max_bytes: None, ss: None, start_byte: None, hevc_ok: None,
+        audio_idx: None, playhead_byte: None, subs_seek_anchor: None,
+    };
+    // Resolve failures (message not in cache yet, transient get_messages
+    // misses, connectivity) are TRANSIENT — 502 keeps the frontend's retry
+    // ladder alive. Only a successful probe with no duration is a real 404.
+    let (_media, _total_size) = match resolve_media_from_path(&folder_id_str, message_id, &data, &token_data, &sq).await {
+        Ok(r) => r,
+        Err(resp) => {
+            let status = resp.status();
+            if status == actix_web::http::StatusCode::NOT_FOUND {
+                return HttpResponse::BadGateway().body("Message not resolvable (transient)");
+            }
+            return resp;
+        }
+    };
+
+    // Cached first (shared with /thumb).
+    if let Some(d) = thumb_duration_map().lock().ok().and_then(|m| m.get(&message_id).copied()) {
+        return HttpResponse::Ok()
+            .insert_header(("Cache-Control", "max-age=3600"))
+            .insert_header(("X-Video-Duration", format!("{:.3}", d)))
+            .body(format!("{:.3}", d));
+    }
+
+    // Input: local cache file when complete, else our own /stream endpoint
+    // (the probe reads only the header region — a small Range).
+    let mut input_source = format!(
+        "http://127.0.0.1:{}/stream/{}/{}?token={}&source_id=duration&max_bytes=2097152",
+        crate::STREAM_PORT, folder_id_str, message_id,
+        query.token.as_deref().unwrap_or("")
+    );
+    if let Some(ref cache_mgr) = **cache {
+        if let Some(meta) = cache_mgr.load_meta(message_id) {
+            if meta.is_complete() {
+                input_source = cache_mgr.data_path(message_id).to_string_lossy().to_string();
+            }
+        }
+    }
+
+    let ffprobe = match crate::ffmpeg_util::ensure_ffprobe() {
+        Ok(p) => p,
+        Err(e) => return HttpResponse::InternalServerError().body(format!("ffprobe unavailable: {}", e)),
+    };
+    let probed = run_stream_probe(
+        &ffprobe,
+        &input_source,
+        "2M",       // header + moov/cues only
+        "1000000",  // 1s analyze budget
+        message_id,
+    ).await.probed_duration;
+    if probed > 1.0 {
+        thumb_duration_map().lock().ok().map(|mut m| m.insert(message_id, probed));
+        log::info!("[DURATION] msg {}: probed {:.1}s", message_id, probed);
+        HttpResponse::Ok()
+            .insert_header(("Cache-Control", "max-age=3600"))
+            .insert_header(("X-Video-Duration", format!("{:.3}", probed)))
+            .body(format!("{:.3}", probed))
+    } else {
+        // Non-video container or probe failure: 404 lets the frontend
+        // distinguish "no duration" from transport errors (retry later).
+        HttpResponse::NotFound().body("No duration")
+    }
+}
+
 #[get("/thumb/{folder_id}/{message_id}")]
 async fn remux_hover_thumb(
     path: web::Path<(String, i32)>,
@@ -7913,6 +7999,7 @@ pub async fn start_streaming_server(
             .service(stream_media_head)
             .service(remux_ts_to_mp4)
             .service(remux_hover_thumb)
+            .service(video_duration_probe)
             .service(audio_tracks_list)
             .service(subtitles_list)
             .service(subtitles_moviehash)
