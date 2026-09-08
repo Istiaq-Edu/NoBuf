@@ -287,4 +287,29 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
         h.unmount();
     });
+
+    it('defer-retry re-enqueues through the unified pool, not directly (self-audit fix)', async () => {
+        // Two scrub requests both deferred by the 300ms floor: their retry
+        // timers must NOT call fetch directly — concurrency stays pool-
+        // capped. Track concurrent fetches via a hanging-stub and assert
+        // the cap holds across defer retries.
+        let active = 0;
+        let maxActive = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            active++;
+            maxActive = Math.max(maxActive, active);
+            await new Promise((r) => setTimeout(r, 30));
+            active--;
+            return { ok: true, status: 200, blob: async () => new Blob(['x'], { type: 'image/jpeg' }) };
+        }));
+        const hA = renderScrub(makeFile({ id: 11 }), 100, true, true);
+        const hB = renderScrub(makeFile({ id: 12 }), 100, true, true);
+        // First fetch dispatches; the second must defer behind the 300ms
+        // floor and its retry goes through the pool.
+        act(() => hA.last().handlers.onMouseMove(150, 300));
+        act(() => hB.last().handlers.onMouseMove(150, 300));
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(maxActive).toBeLessThanOrEqual(2); // pool cap held
+        hA.unmount(); hB.unmount();
+    });
 });

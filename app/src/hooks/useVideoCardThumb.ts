@@ -253,6 +253,9 @@ export function __resetThumbModuleForTests(): void {
     retryTriggers.clear();
     scrubBuckets.clear();
     scrubCooldowns.clear();
+    for (const timer of pendingScrubRetries.values()) clearTimeout(timer);
+    pendingScrubRetries.clear();
+    scrubAborters.clear();
 }
 
 function pumpQueue(): void {
@@ -740,6 +743,10 @@ export interface ScrubDisplayState {
 /** Scrub fetch aborters per card-key (latest-wins: a new bucket request
  * aborts the previous). Cleaned on unmount/restore. */
 const scrubAborters = new Map<string, AbortController>();
+/** Defer-retry timers for scrub pacing retries, keyed `{cardKey}:{nonce}`
+ * (per-instance nonce counters collide across cards). Cleared on
+ * scrub-end/unmount so restores don't leave armed timers re-enqueueing. */
+const pendingScrubRetries = new Map<string, ReturnType<typeof setTimeout>>();
 
 /** Abort + forget the in-flight scrub fetch for a key. */
 export function cancelScrubJob(folderId: number | null | undefined, messageId: number): void {
@@ -796,13 +803,20 @@ export function useVideoScrub(
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
     const fetchNonce = useRef(0);
 
-    // Abort the in-flight scrub fetch when the card unmounts (spec §2.8:
-    // scrub abort on unmount).
+    // Abort the in-flight scrub fetch + disarm defer-retry timers when the
+    // card unmounts (spec §2.8: scrub abort on unmount).
     useEffect(() => {
         return () => {
+            const prefix = `${key}:`;
+            for (const [id, timer] of [...pendingScrubRetries.entries()]) {
+                if (id.startsWith(prefix)) {
+                    clearTimeout(timer);
+                    pendingScrubRetries.delete(id);
+                }
+            }
             cancelScrubJob(folderId, file.id);
         };
-    }, [folderId, file.id]);
+    }, [key, folderId, file.id]);
 
     // Cooldown-expiry watcher: clears the cooldown mark so a later mousemove
     // retries instead of waiting for the next bucket change.
@@ -878,12 +892,21 @@ export function useVideoScrub(
                     scrubCooldowns.delete(key);
                     setDisplay({ dataUrl: outcome.dataUrl, dimmed: false, bucketIdx: idx });
                     return;
-                case 'defer':
-                    // Pacing floor not met yet — retry shortly (slot-free).
-                    setTimeout(() => {
-                        if (nonce === fetchNonce.current && !ctl.signal.aborted) attempt();
-                    }, Math.max(50, outcome.dueAt - Date.now()));
+                case 'defer': {
+                    // Pacing floor not met yet — retry via the POOL (never
+                    // call attempt() directly: the unified ≤2 cap must hold
+                    // for scrub retries too, or two cards' defer timers can
+                    // stack 4 concurrent fetches).
+                    const retryDelay = Math.max(50, outcome.dueAt - Date.now());
+                    const retryId = `${key}:${nonce}`;
+                    const retryTimer = setTimeout(() => {
+                        pendingScrubRetries.delete(retryId);
+                        if (nonce !== fetchNonce.current || ctl.signal.aborted) return;
+                        enqueueGeneration(`${key}#s${idx}#${nonce}#r`, attempt);
+                    }, retryDelay);
+                    pendingScrubRetries.set(retryId, retryTimer);
                     return;
+                }
                 case 'busy':
                     // Playback started mid-scrub — yield the display back to
                     // the static thumb (spec §0 "Yield to playback").
@@ -921,10 +944,18 @@ export function useVideoScrub(
         // Restore-to-static (spec frontend-P1): mouseleave + dragend +
         // pointerdown all route here.
         fetchNonce.current++;
+        // Disarm THIS card's defer-retry timers + abort the in-flight fetch.
+        const prefix = `${key}:`;
+        for (const [id, timer] of [...pendingScrubRetries.entries()]) {
+            if (id.startsWith(prefix)) {
+                clearTimeout(timer);
+                pendingScrubRetries.delete(id);
+            }
+        }
         cancelScrubJob(folderId, file.id);
         setHoverBucket(null);
         setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null });
-    }, [folderId, file.id]);
+    }, [key, folderId, file.id]);
 
     // Hover-bucket effect: fetch the bucket whenever it changes (and once
     // on scrub start when the first mousemove lands).
