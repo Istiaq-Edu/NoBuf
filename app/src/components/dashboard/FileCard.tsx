@@ -184,9 +184,20 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
+                        {/* Scrub fetch in flight: small spinner over the
+                            dimmed frame (per-video loading cue). */}
+                        {scrub.pending && (
+                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                <div className="w-6 h-6 border-2 border-white/25 border-t-white/90 rounded-full animate-spin" />
+                            </div>
+                        )}
                         {/* No gradient for video cards (spec §2.6.2) — the
-                            bottom overlay is gone; the top bar carries its
-                            own translucent strip. */}
+                            bottom info bar carries its own gradient. */}
+                    </div>
+                ) : isVideo && videoThumb.status === 'generating' ? (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center p-4 gap-3">
+                        <FileTypeIcon filename={file.name} size="lg" className="opacity-30" />
+                        <div className="w-6 h-6 border-2 border-nobuf-primary/30 border-t-nobuf-primary rounded-full animate-spin" data-testid="thumb-loading" />
                     </div>
                 ) : (
                     <div className="absolute inset-0 flex items-center justify-center p-4">
