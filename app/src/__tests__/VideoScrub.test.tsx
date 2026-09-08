@@ -437,3 +437,95 @@ describe('FileCard scrub wiring (rendered component)', () => {
         utils.unmount();
     });
 });
+
+// ─── Video top bar (Phase 4, spec §2.6.2) ─────────────────────────────────
+
+describe('FileCard video top bar (Phase 4)', () => {
+    function renderVideoCard(duration?: number) {
+        return render(
+            <CacheSessionProvider>
+                <FileCard
+                    file={makeFile({ id: 90, duration })}
+                    onDelete={() => {}}
+                    onDownload={() => {}}
+                    isSelected={false}
+                    activeFolderId={100}
+                />
+            </CacheSessionProvider>,
+        );
+    }
+
+    it('renders the top bar with icon, name, duration and size; no bottom overlay', async () => {
+        const utils = renderVideoCard(65);
+        // Top bar present with the name and formatted duration + size.
+        const bar = await waitFor(() => {
+            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            expect(el).toBeTruthy();
+            return el!;
+        });
+        expect(bar.textContent).toContain('movie.mkv');
+        expect(bar.textContent).toContain('1:05');
+        expect(bar.textContent).toContain('1 KB');
+        // Bottom overlay gone for video cards (no h3 filename outside the bar).
+        const h3s = utils.container.querySelectorAll('h3');
+        expect(h3s.length).toBe(0);
+        utils.unmount();
+    });
+
+    it('renders the top bar in the ICON state too (no thumb generated)', async () => {
+        // tier-B returns none; tier-C fails definitively → icon state, but
+        // the top bar must still show name/duration/size (spec §2.6.2).
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') return { data_url: null, source: 'none' };
+            return {};
+        });
+        vi.stubGlobal('fetch', stubFetchStatus(502));
+        const utils = renderVideoCard(7325);
+        const bar = await waitFor(() => {
+            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            expect(el).toBeTruthy();
+            return el!;
+        });
+        expect(bar.textContent).toContain('2:02:05');
+        expect(bar.textContent).toContain('movie.mkv');
+        // No video img in icon state.
+        expect(utils.container.querySelector('img')).toBeNull();
+        utils.unmount();
+    });
+
+    it('image cards keep the bottom overlay and never show the top bar', async () => {
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_thumbnail') return 'data:image/jpeg;base64,IMG';
+            return {};
+        });
+        const utils = render(
+            <CacheSessionProvider>
+                <FileCard
+                    file={makeFile({ id: 91, name: 'photo.jpg', duration: undefined })}
+                    onDelete={() => {}}
+                    onDownload={() => {}}
+                    isSelected={false}
+                    activeFolderId={100}
+                />
+            </CacheSessionProvider>,
+        );
+        await waitFor(() => {
+            expect(utils.container.querySelector('img')).toBeTruthy();
+        });
+        expect(utils.container.querySelector('[class*="backdrop-blur"]')).toBeNull();
+        expect(utils.container.querySelectorAll('h3').length).toBe(1);
+        utils.unmount();
+    });
+
+    it('video cards without duration show size only (no dangling separator)', async () => {
+        const utils = renderVideoCard(undefined);
+        const bar = await waitFor(() => {
+            const el = utils.container.querySelector('[class*="backdrop-blur"]') as HTMLElement | null;
+            expect(el).toBeTruthy();
+            return el!;
+        });
+        expect(bar.textContent).toContain('1 KB');
+        expect(bar.textContent).not.toContain('·');
+        utils.unmount();
+    });
+});

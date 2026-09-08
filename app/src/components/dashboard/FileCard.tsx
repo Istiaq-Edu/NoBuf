@@ -6,7 +6,7 @@ import { TelegramFile } from '../../types';
 import { FileTypeIcon } from '../FileTypeIcon';
 import { useCacheSession } from '../../context/CacheSessionContext';
 import { isVideoFile } from '../../utils';
-import { useVideoCardThumb, retryThumbFromTierC, fileFolderId, useVideoScrub, evictScrubBucket } from '../../hooks/useVideoCardThumb';
+import { useVideoCardThumb, retryThumbFromTierC, fileFolderId, useVideoScrub, evictScrubBucket, formatDuration } from '../../hooks/useVideoCardThumb';
 
 interface FileCardProps {
     file: TelegramFile;
@@ -181,8 +181,9 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
-                        {/* Gradient overlay for text readability */}
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+                        {/* No gradient for video cards (spec §2.6.2) — the
+                            bottom overlay is gone; the top bar carries its
+                            own translucent strip. */}
                     </div>
                 ) : (
                     <div className="absolute inset-0 flex items-center justify-center p-4">
@@ -193,6 +194,21 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                         ) : (
                             <FileTypeIcon filename={file.name} size="lg" />
                         )}
+                    </div>
+                )}
+
+                {/* Video top bar (spec §2.6.2): translucent dark strip in
+                    BOTH icon and thumb states (else generating cards lose
+                    the filename). pl-9 clears the z-10 checkmark (top-2
+                    left-2); pr-20 clears hover actions (top-2 right-2). */}
+                {isVideo && (
+                    <div className="absolute top-0 left-0 right-0 z-[5] flex items-center gap-1.5 pl-9 pr-20 px-3 pt-2 pb-1.5 bg-black/45 backdrop-blur-[2px] pointer-events-none">
+                        <FileTypeIcon filename={file.name} size="sm" />
+                        <span className="text-xs text-white/90 truncate" title={file.name}>{file.name}</span>
+                        <span className="ml-auto text-[10px] font-mono text-white/75 whitespace-nowrap">
+                            {formatDuration(file.duration)}
+                            {file.duration ? ' · ' : ''}{file.sizeStr}
+                        </span>
                     </div>
                 )}
 
@@ -224,11 +240,16 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     </div>
                 )}
 
-                {/* File info overlay at bottom */}
-                <div className={`absolute bottom-0 left-0 right-0 p-3 ${thumbnail ? 'text-white' : 'text-nobuf-text'}`}>
-                    <h3 className="text-sm font-medium truncate w-full" title={file.name}>{file.name}</h3>
-                    <p className={`text-xs mt-0.5 ${thumbnail ? 'text-white/70' : 'text-nobuf-subtext'}`}>{file.sizeStr}</p>
-                </div>
+                {/* File info overlay at bottom — REMOVED for video cards
+                    (spec §2.6.2: the top bar carries name/duration/size;
+                    the bottom overlay + gradient would collide with
+                    scrubbed frames). Images/folders keep theirs. */}
+                {!isVideo && (
+                    <div className={`absolute bottom-0 left-0 right-0 p-3 ${thumbnail ? 'text-white' : 'text-nobuf-text'}`}>
+                        <h3 className="text-sm font-medium truncate w-full" title={file.name}>{file.name}</h3>
+                        <p className={`text-xs mt-0.5 ${thumbnail ? 'text-white/70' : 'text-nobuf-subtext'}`}>{file.sizeStr}</p>
+                    </div>
+                )}
 
                 {/* Quick actions on hover */}
                 <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1 z-10">

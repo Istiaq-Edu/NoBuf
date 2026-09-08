@@ -82,8 +82,8 @@ export function fileFolderId(file: TelegramFile, activeFolderId: number | null):
 }
 
 /** Format seconds as m:ss / h:mm:ss for the card's duration badge (Phase 4). */
-export function formatDuration(seconds: number): string {
-    if (!Number.isFinite(seconds) || seconds < 0) return '';
+export function formatDuration(seconds: number | undefined | null): string {
+    if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '';
     const s = Math.floor(seconds);
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
