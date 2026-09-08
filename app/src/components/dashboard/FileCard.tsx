@@ -1,6 +1,6 @@
 ﻿import { motion } from 'framer-motion';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Folder, Trash2 } from 'lucide-react';
+import { Folder } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { TelegramFile } from '../../types';
 import { FileTypeIcon } from '../FileTypeIcon';
@@ -29,7 +29,10 @@ function isImageFile(filename: string): boolean {
     return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(ext);
 }
 
-export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onContextMenu, onDrop, onDragStart, onDragEnd, activeFolderId, height, onToggleSelection }: FileCardProps) {
+export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, isSelected, onClick, onContextMenu, onDrop, onDragStart, onDragEnd, activeFolderId, height, onToggleSelection }: FileCardProps) {
+    // onDownload/onDelete stay in the interface (FileExplorer passes them;
+    // the context menu consumes them at the view level). The hover buttons
+    // that used them directly were removed per user request.
     const isFolder = file.type === 'folder';
     const [isDragOver, setIsDragOver] = useState(false);
     const [thumbnail, setThumbnail] = useState<string | null>(null);
@@ -142,7 +145,6 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     scrubHandlers.onScrubEnd();
                     if (onDragEnd) onDragEnd();
                 }}
-                whileHover={{ y: -4 }}
                 onMouseMove={(e: React.MouseEvent) => {
                     if (!isVideo) return;
                     const rect = cardRef.current?.getBoundingClientRect();
@@ -151,9 +153,10 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                 }}
                 onMouseLeave={scrubHandlers.onScrubEnd}
                 onPointerDown={scrubHandlers.onScrubEnd}
-                className={`group cursor-pointer bg-nobuf-surface rounded-xl overflow-hidden border hover:shadow-[0_4px_20px_rgba(0,0,0,0.2)] transition-all relative
-                ${isSelected ? 'border-nobuf-primary bg-nobuf-primary/5 ring-1 ring-nobuf-primary' : 'border-nobuf-border hover:border-nobuf-primary/50'}
-                ${isDragOver ? 'ring-2 ring-nobuf-primary bg-nobuf-primary/20 scale-105' : ''}`}
+                className={`group cursor-pointer bg-nobuf-surface rounded-xl overflow-hidden border relative
+                ${isSelected ? 'border-nobuf-primary bg-nobuf-primary/5 ring-1 ring-nobuf-primary' : 'border-nobuf-border'}
+                ${isDragOver ? 'ring-2 ring-nobuf-primary bg-nobuf-primary/20 scale-105' : ''}
+                transition-[box-shadow,border-color] duration-200 hover:border-nobuf-primary/70 hover:shadow-[0_0_0_1px_rgba(29,252,159,0.35),0_0_18px_rgba(29,252,159,0.25),0_4px_24px_rgba(0,0,0,0.35)]`}
                 style={height ? { height: `${height}px` } : { aspectRatio: '4/3' }}
             >
                 {/* Thumbnail or Icon */}
@@ -197,20 +200,23 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     </div>
                 )}
 
-                {/* Video top bar (spec §2.6.2, P4-review: pr-16 + shrinkable
-                    metadata — pr-20 + a nowrap metadata span overflowed
-                    140/200px cards and rendered under the hover buttons).
-                    pl-9 clears the z-10 checkmark (8..28px from left);
-                    pr-16 clears the hover actions (8..52px from right). */}
+                {/* Video info bar (user revision: BOTTOM strip, format icon
+                    left, two-line title, duration+size right). No more
+                    top-corner padding constraints — the hover buttons are
+                    gone and the checkmark stays top-left. */}
                 {isVideo && (
-                    <div data-testid="video-top-bar" className="absolute top-0 left-0 right-0 z-[5] flex items-center gap-1.5 pl-9 pr-16 px-3 pt-2 pb-1.5 bg-black/60 backdrop-blur-[2px] pointer-events-none">
-                        <FileTypeIcon filename={file.name} size="sm" />
-                        <span className="text-xs text-white/90 truncate min-w-0" title={file.name}>{file.name}</span>
-                        <span className="ml-auto text-[10px] font-mono text-white/75 whitespace-nowrap min-w-0 truncate">
-                            {file.duration != null && file.duration > 0
-                                ? `${formatDuration(file.duration)} · ${file.sizeStr}`
-                                : file.sizeStr}
-                        </span>
+                    <div data-testid="video-top-bar" className="absolute bottom-0 left-0 right-0 z-[5] flex items-start gap-2 px-3 py-2 bg-gradient-to-t from-black/85 via-black/55 to-transparent pointer-events-none">
+                        <div className="pt-0.5 shrink-0">
+                            <FileTypeIcon filename={file.name} size="sm" />
+                        </div>
+                        <div className="flex-1 min-w-0 flex flex-col">
+                            <span className="text-xs text-white/90 leading-tight line-clamp-2 break-all" title={file.name}>{file.name}</span>
+                            <span className="text-[10px] font-mono text-white/75 mt-0.5 whitespace-nowrap">
+                                {file.duration != null && file.duration > 0
+                                    ? `${formatDuration(file.duration)} · ${file.sizeStr}`
+                                    : file.sizeStr}
+                            </span>
+                        </div>
                     </div>
                 )}
 
@@ -225,7 +231,9 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     {isSelected && <div className="w-1.5 h-1.5 bg-black rounded-full" />}
                 </div>
 
-                {/* Cache session badge — green progress bar + percentage */}
+                {/* Cache session badge — green progress bar + percentage.
+                    For videos the label sits ABOVE the bottom info bar
+                    (it would overlap the duration/size text otherwise). */}
                 {cacheInfo && cacheInfo.percentage > 0 && !isFolder && (
                     <div className="absolute bottom-0 left-0 right-0 z-10">
                         {/* Green progress bar at bottom edge */}
@@ -236,7 +244,7 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                             />
                         </div>
                         {/* Percentage label */}
-                        <div className="absolute bottom-1 right-2 text-[10px] font-mono text-green-400 bg-black/50 px-1 rounded">
+                        <div className={`absolute right-2 text-[10px] font-mono text-green-400 bg-black/50 px-1 rounded ${isVideo ? 'bottom-[54px]' : 'bottom-1'}`}>
                             {cacheInfo.percentage >= 100 ? '100% cached' : `${cacheInfo.percentage}% cached`}
                         </div>
                     </div>
@@ -253,15 +261,9 @@ export function FileCard({ file, onDelete, onDownload, isSelected, onClick, onCo
                     </div>
                 )}
 
-                {/* Quick actions on hover */}
-                <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1 z-10">
-                    <button onClick={(e) => { e.stopPropagation(); onDownload() }} className="file-action-btn p-1 bg-black/50 rounded-full hover:bg-green-500 hover:text-white text-white/70" title="Download">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3 h-3"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                    </button>
-                    <button onClick={(e) => { e.stopPropagation(); onDelete() }} className="file-action-btn p-1 bg-black/50 rounded-full hover:bg-red-500 hover:text-white text-white/70" title="Delete">
-                        <Trash2 className="w-3 h-3" />
-                    </button>
-                </div>
+                {/* Hover quick-actions removed (user request): Download and
+                    Delete live in the right-click context menu; the buttons
+                    cluttered the card edge on hover. */}
             </motion.div>
         </div>
     )
