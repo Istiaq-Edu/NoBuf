@@ -32,6 +32,8 @@ import {
     evictThumbKey,
     retryThumbFromTierC,
     useVideoCardThumb,
+    useVideoScrub,
+    cancelScrubJob,
     THUMB_POOL_MAX_CONCURRENT,
 } from '../hooks/useVideoCardThumb';
 import { invoke } from '@tauri-apps/api/core';
@@ -649,5 +651,114 @@ describe('enabled gate', () => {
         expect(h2.lastState().status).toBe('idle');
         expect(invoke).not.toHaveBeenCalled();
         h.unmount(); h2.unmount();
+    });
+});
+
+// ── Phase 2 storm-fix tests (2026-09-09) ────────────────────────────────────
+
+describe('Phase 2: storm-fix dispatch semantics', () => {
+    it('F1: first-time generation does NOT fire a concurrent duration probe', async () => {
+        // OLD: a generating card also enqueued the '#durp0' /duration probe —
+        // the request pair that fed the cold-open storm. NEW: /thumb alone
+        // runs; its ok-path publishes the duration via X-Video-Duration.
+        const calls: string[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
+            calls.push(String(url));
+            return { ok: true, status: 200, blob: async () => new Blob(['j'], { type: 'image/jpeg' }) };
+        }));
+        const h = renderHook(makeFile({ duration: null }), null, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('generating'));
+        await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+        expect(calls.filter((u) => u.includes('/duration/'))).toHaveLength(0);
+        h.unmount();
+    });
+
+    it('F2: one HTTP lane per message at a time (base-key serialization)', async () => {
+        // Two lanes on ONE message (probe K#durp0 + scrub K#s0#n) must never
+        // hold the pool concurrently — the backend serializes /thumb and
+        // /duration per message; concurrent lanes 429 and supersede each
+        // other's downloads (the storm). Hold the FIRST lane open; the second
+        // must not start until it ends.
+        const events: string[] = [];
+        let releaseFirst: () => void = () => {};
+        vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
+            const u = String(url);
+            if (u.includes('/thumb/') || u.includes('/duration/')) {
+                const lane = u.includes('/duration/') ? 'dur' : 'thumb';
+                events.push(`start:${lane}`);
+                if (events.filter((e) => e.startsWith('start:')).length === 1) {
+                    await new Promise<void>((r) => { releaseFirst = r; });
+                }
+                events.push(`end:${lane}`);
+            }
+            return { ok: true, status: 200, blob: async () => new Blob(['j'], { type: 'image/jpeg' }) };
+        }));
+        vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+            if (cmd === 'cmd_get_video_thumb') {
+                return { data_url: 'data:image/jpeg;base64,AAA', source: 'disk' };
+            }
+            return undefined;
+        });
+        // Lane A: mount → tier-B disk hit → ready; then REMOUNT so the
+        // cache-hit branch (memCache path) runs its effect and enqueues the
+        // dedicated duration probe.
+        const h = renderHook(makeFile({ duration: null, id: 90 }), null, true);
+        await vi.waitFor(() => expect(h.lastState().status).toBe('ready'));
+        h.unmount();
+        const h2 = renderHook(makeFile({ duration: null, id: 90 }), null, true);
+        await vi.waitFor(() => expect(h2.lastState().status).toBe('ready'));
+        // Lane B: scrub hook on the SAME message enqueues a bucket fetch.
+        let scrubApi: { handlers: { onHoverStart: () => void } } | null = null;
+        const Probe = () => {
+            scrubApi = useVideoScrub(makeFile({ duration: 7200, id: 90 }), null, true, true);
+            return null;
+        };
+        const utils = render(<Probe />);
+        await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+        await act(async () => { scrubApi!.handlers.onHoverStart(); });
+        // Wait PAST the 300ms tier-C pacing floor so a (correctly serialized)
+        // scrub fetch would dispatch right after the probe lane ends — but
+        // the probe lane is still HANGING, so with the lane fix in place the
+        // scrub fetch must not start even after the pacing window elapses.
+        await act(async () => { await new Promise((r) => setTimeout(r, 700)); });
+        // The probe lane is still hanging; the scrub fetch must NOT have
+        // started. (Lane fix removed → it starts → 'start:thumb' appears.)
+        expect(events).toContain('start:dur');
+        expect(events).not.toContain('start:thumb');
+        expect(events).not.toContain('end:dur');
+        releaseFirst();
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        utils.unmount();
+        h2.unmount();
+    });
+
+    it('F4: cancelScrubJob never hard-aborts the in-flight fetch', async () => {
+        // OLD: ctl.abort() killed the request mid-flight (backend marker race
+        // → 429 livelock; <5MB fragments → full re-bootstraps). NEW: the
+        // cancel only bumps the display nonce; the fetch completes and its
+        // frame lands in the session bucket store.
+        let sawAbortEvent = false;
+        let fetchStarted = false;
+        vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+            fetchStarted = true;
+            init?.signal?.addEventListener('abort', () => { sawAbortEvent = true; });
+            await new Promise((r) => setTimeout(r, 120));
+            return { ok: true, status: 200, blob: async () => new Blob(['j'], { type: 'image/jpeg' }) };
+        }));
+        let scrubApi: { handlers: { onHoverStart: () => void; onScrubEnd: () => void } } | null = null;
+        const Probe = () => {
+            scrubApi = useVideoScrub(makeFile({ duration: 7200, id: 77 }), null, true, true);
+            return null;
+        };
+        const utils = render(<Probe />);
+        await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+        await act(async () => { scrubApi!.handlers.onHoverStart(); });
+        await act(async () => {
+            await vi.waitFor(() => { expect(fetchStarted).toBe(true); });
+        });
+        act(() => { cancelScrubJob(null, 77); }); // hover-end mid-fetch
+        await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+        expect(sawAbortEvent).toBe(false);
+        utils.unmount();
     });
 });

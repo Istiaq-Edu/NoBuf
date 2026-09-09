@@ -281,13 +281,25 @@ export function __resetThumbModuleForTests(): void {
 }
 
 function pumpQueue(): void {
+    // STORM FIX (Phase 2, 2026-09-09): per-message base-key serialization.
+    // Job keys carry an optional '#suffix' lane tag (duration probe = '#durpN',
+    // scrub retries = '#rN'); the BASE key (before '#') is the message identity.
+    // The backend serializes /thumb and /duration per message (thumb_inflight +
+    // register_download), so two lanes racing on one message eat 429s and
+    // supersede each other's downloads. Only ONE lane per base key runs at a
+    // time; the other waits in the queue. Cross-message parallelism unchanged.
+    const inflightBaseKeys = new Set<string>();
+    for (const k of inflightGenKeys) inflightBaseKeys.add(k.split('#')[0]);
     while (genActive < THUMB_POOL_MAX_CONCURRENT && genQueue.length > 0) {
-        const job = genQueue.shift()!;
+        const idx = genQueue.findIndex((j) => !inflightBaseKeys.has(j.key.split('#')[0]));
+        if (idx < 0) return; // every queued job's message is busy — wait
+        const job = genQueue.splice(idx, 1)[0];
         // Playback gate: pause ALL dispatch while streaming/downloading.
         if (playbackBusy) {
             genQueue.unshift(job);
             return;
         }
+        inflightBaseKeys.add(job.key.split('#')[0]);
         genActive++;
         inflightGenKeys.add(job.key);
         void (async () => {
@@ -424,10 +436,20 @@ function enqueueDurationProbe(folderId: number | null, messageId: number): void 
         durationProbeRetries.set(key, n);
         setTimeout(() => {
             if (durationProbeDead.has(key)) { durationProbeInflight.delete(key); return; }
-            enqueueGeneration(`${key}#durp${n}`, run);
+            enqueueGeneration(`${key}#durp${n}`, gatedRun);
         }, 10_000 * Math.pow(2, n - 1));
     };
-    enqueueGeneration(`${key}#durp0`, run);
+    // STORM FIX (Phase 2, 2026-09-09): probes pass through the tier-C pacing
+    // gate (min-interval between /thumb-lane HTTP dispatches) so a folder-open
+    // burst of probes can't machine-gun the backend while thumbnails are also
+    // in flight. Requeue through the same gate after each retry ladder step.
+    const gatedRun = async (): Promise<void> => {
+        const wait = lastTierCDispatch + THUMB_FETCH_MIN_INTERVAL_MS - Date.now();
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        lastTierCDispatch = Date.now();
+        await run();
+    };
+    enqueueGeneration(`${key}#durp0`, gatedRun);
 }
 
 interface TierCContext {
@@ -997,6 +1019,14 @@ export interface ScrubDisplayState {
 /** Scrub fetch aborters per card-key (latest-wins: a new bucket request
  * aborts the previous). Cleaned on unmount/restore. */
 const scrubAborters = new Map<string, AbortController>();
+
+// STORM FIX (Phase 2, 2026-09-09): module-level nonce-bump registry. The
+// scrub fetch's staleness guard is a per-instance ref (fetchNonce); a
+// module-level cancel (hover-end/unmount via cancelScrubJob) can't reach it
+// directly. Mounted scrub hooks register their bump callback here; the bump
+// discards DISPLAY updates for superseded fetches without hard-aborting the
+// HTTP request (see cancelScrubJob).
+const scrubNonceBumps = new Map<string, Set<() => void>>();
 /** Defer-retry timers for scrub pacing retries, keyed `{cardKey}:{nonce}`
  * (per-instance nonce counters collide across cards). Cleared on
  * scrub-end/unmount so restores don't leave armed timers re-enqueueing. */
@@ -1020,12 +1050,18 @@ function registerScrubReset(key: string, fn: () => void): () => void {
 
 /** Abort + forget the in-flight scrub fetch for a key. */
 export function cancelScrubJob(folderId: number | null | undefined, messageId: number): void {
+    // STORM FIX (Phase 2, 2026-09-09): nonce-bump ONLY, no ctl.abort().
+    // A hard abort kills the /thumb HTTP request mid-flight; the backend's
+    // per-message in-flight marker then races the abort (429 livelock), and
+    // any killed /stream fallback leaves <5MB fragments that force full
+    // Telegram re-bootstraps. The fetch itself is cheap to let finish —
+    // its frame lands in the session bucket store (still useful on
+    // re-hover). The nonce bump discards the DISPLAY update, which is the
+    // only thing hover-end actually needs to cancel.
     const key = thumbKey(folderId, messageId);
-    const ctl = scrubAborters.get(key);
-    if (ctl) {
-        ctl.abort();
-        scrubAborters.delete(key);
-    }
+    const bumps = scrubNonceBumps.get(key);
+    if (bumps) for (const fn of [...bumps]) fn();
+    scrubAborters.delete(key);
 }
 
 /**
@@ -1098,6 +1134,22 @@ export function useVideoScrub(
     // null = not hovering (static thumb shown).
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
     const fetchNonce = useRef(0);
+    // Register this instance's nonce bump so module-level cancelScrubJob
+    // can discard display updates without hard-aborting the fetch.
+    useEffect(() => {
+        const key = thumbKey(folderId, file.id);
+        let set = scrubNonceBumps.get(key);
+        if (!set) {
+            set = new Set();
+            scrubNonceBumps.set(key, set);
+        }
+        const bump = () => { fetchNonce.current++; };
+        set.add(bump);
+        return () => {
+            set.delete(bump);
+            if (set.size === 0) scrubNonceBumps.delete(key);
+        };
+    }, [folderId, file.id]);
     // The interval driving the auto-advance loop (null when idle).
     const loopTimer = useRef<ReturnType<typeof setInterval> | null>(null);
     // Hover-active flag: set on hover start, cleared SYNCHRONOUSLY on
@@ -1463,12 +1515,13 @@ export function useVideoCardThumb(
         }
         setState({ status: 'generating' });
         ensureDocListener();
-        // Duration probe runs on the DEDICATED path for first-time videos
-        // too (not only cache-served cards): a thumbnail failure must not
-        // strand the duration chip (user QA).
-        if (effectiveDuration === undefined) {
-            enqueueDurationProbe(folderId, file.id);
-        }
+        // STORM FIX (Phase 2, 2026-09-09): NO first-time duration probe.
+        // /thumb's ok-path already publishes the container-probed duration
+        // (same ffprobe pass — zero extra bytes). Firing the dedicated
+        // /duration probe concurrently was the request pair that fed the
+        // cold-open download storm. The dedicated probe remains for the
+        // cache-served and failed paths below (no /thumb fetch happens
+        // there, so the duration would otherwise never land).
 
         // The full generation attempt, re-runnable: deferrals (pacing,
         // budget, playback, retryable 503/429) re-schedule THIS closure
