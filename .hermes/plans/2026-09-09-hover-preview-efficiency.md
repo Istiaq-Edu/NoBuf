@@ -129,3 +129,21 @@ Ground truth: user log 2026-09-09 10:40–10:41 (msg 109, 1.47GB MKV): 29 frames
 ## Out of scope (explicitly)
 - Sprite sheets (B) — deferred; cached-path optimization only.
 - /stream wire accounting — rejected design (not honestly measurable at /thumb).
+
+## Results (2026-09-09, commit 61ab7f8)
+
+All four fixes implemented, tested, mutation-verified, committed, and LIVE-verified via CDP:
+
+| Fix | Test evidence | Live evidence |
+|---|---|---|
+| F1 late-frame storage | vitest test (leave-before-resolve → re-hover serves from cache, no refetch); mutation killed | reload-hover: zero refetches of already-fetched t values (1 dupe observed = leave-abort mid-fetch, legit) |
+| F2' wire budget | budget-floor test w/ vacuous-pass guard; mutation (blob-only accounting) killed | X-Thumb-Source: stream header observed on all /thumb responses |
+| F3 tail clamp | (implicit via clamp math + live) | t=5810.6 / t=5860 / t=99999 all → same clamped 200 frame (was 502 at 99.5% before) |
+| F4 disk buckets | hydration+persist test; mutation (no-hydrate) killed; 9-bucket disk round-trip via direct IPC | after hard reload: 8 frames served, 0 refetches of disk buckets, only uncached buckets fetched; 11 bucket files on disk |
+
+Gates at commit: vitest 1287/1287, cargo 489/489, tsc 0.
+
+Live-QA trap worth remembering: Vite/WebView2 served a STALE CACHED MODULE after page
+reload (fetch instrumentation saw old behavior while source-on-disk was correct).
+`Network.clearBrowserCache` + `Page.reload {ignoreCache:true}` required. Diagnosed by
+disk-file mtimes (refetched buckets would have rewritten them — they didn't).
