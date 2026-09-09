@@ -59,12 +59,12 @@ import { render, act, waitFor } from '@testing-library/react';
 import * as React from 'react';
 
 interface ScrubHandle {
-    last: () => { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } };
+    last: () => { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; netFetching: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } };
     unmount: () => void;
 }
 
 function renderScrub(file: TelegramFile, folderId: number | null, enabled: boolean, staticReady: boolean): ScrubHandle {
-    let out: { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } } | null = null;
+    let out: { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; netFetching: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } } | null = null;
     const Probe = () => {
         out = useVideoScrub(file, folderId, enabled, staticReady);
         return null;
@@ -490,6 +490,37 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         expect(calls).toBe(1); // bucket 0 served from cache, no refetch
         // And the display shows the stored frame.
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        h.unmount();
+    });
+
+    it('netFetching: lit ONLY while a network fetch is on the wire — cached buckets and post-settle never light it', async () => {
+        // The top progress line's contract: it must not appear for
+        // session/disk-cached frames (instant display) or after the fetch
+        // settles — only during the actual Telegram round-trip.
+        const gate = deferred<void>();
+        let call = 0;
+        vi.stubGlobal('fetch', vi.fn(() => {
+            call++;
+            return (async () => {
+                await gate.promise;
+                return { ok: true, status: 200, blob: async () => new Blob(['f'], { type: 'image/jpeg' }) };
+            })();
+        }));
+        const h = renderScrub(makeFile({ id: 91 }), 100, true, true);
+        // Hover: bucket 0 fetch dispatches but hangs (on the wire).
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(call).toBe(1));
+        await vi.waitFor(() => expect(h.last().scrub.netFetching).toBe(true));  // line lit
+        // Frame lands: line off immediately, frame displayed.
+        gate.resolve();
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        await vi.waitFor(() => expect(h.last().scrub.netFetching).toBe(false)); // line off
+        // Leave + re-hover: bucket 0 is CACHED now — the line must stay off
+        // through the cached display (no fetch dispatched for it).
+        act(() => h.last().handlers.onScrubEnd());
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        expect(h.last().scrub.netFetching).toBe(false); // cached bucket — no line
         h.unmount();
     });
 

@@ -986,6 +986,12 @@ export interface ScrubDisplayState {
     /** True while an exact-bucket fetch is in flight (per-video loading
      * cue for the hover-preview). */
     pending: boolean;
+    /** True ONLY while a /thumb fetch is actually on the wire (network
+     * fetch from Telegram dispatched, not yet settled). Distinct from
+     * `pending` (dim-then-exact display state): disk hydration and
+     * cached-bucket ticks are `pending` but not `netFetching`. Drives
+     * the thin top progress line on the card. */
+    netFetching: boolean;
 }
 
 /** Scrub fetch aborters per card-key (latest-wins: a new bucket request
@@ -1087,7 +1093,7 @@ export function useVideoScrub(
     const duration = file.duration ?? discoveredDuration;
     const canScrub = enabled && staticReady && scrubBucketCount(duration) > 0;
 
-    const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+    const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
     // The auto-advance loop's current bucket (display source of truth);
     // null = not hovering (static thumb shown).
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
@@ -1130,7 +1136,7 @@ export function useVideoScrub(
             fetchNonce.current++;
             cancelScrubJob(folderId, file.id);
             setHoverBucket(null);
-            setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+            setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
         });
     }, [key, enabled, folderId, file.id, stopLoop]);
 
@@ -1178,18 +1184,18 @@ export function useVideoScrub(
         const exact = scrubBuckets.get(key)?.get(idx);
         const near = nearestBucket(key, idx);
         if (exact !== undefined) {
-            setDisplay({ dataUrl: exact, dimmed: false, bucketIdx: idx, pending: false });
+            setDisplay((prev) => ({ ...prev, dataUrl: exact, dimmed: false, bucketIdx: idx, pending: false }));
         } else {
             // No exact bucket yet: dim the nearest if cached, and mark
             // pending either way (a fetch is about to go out).
-            setDisplay(() => {
+            setDisplay((prev) => {
                 if (near >= 0) {
                     const nearUrl = scrubBuckets.get(key)?.get(near);
                     if (nearUrl !== undefined) {
-                        return { dataUrl: nearUrl, dimmed: true, bucketIdx: near, pending: true };
+                        return { ...prev, dataUrl: nearUrl, dimmed: true, bucketIdx: near, pending: true };
                     }
                 }
-                return { dataUrl: null, dimmed: false, bucketIdx: null, pending: true };
+                return { ...prev, dataUrl: null, dimmed: false, bucketIdx: null, pending: true };
             });
         }
         if (exact !== undefined) return; // nothing to fetch
@@ -1254,7 +1260,7 @@ export function useVideoScrub(
                             publishDiscoveredDuration(key, outcome.duration);
                         }
                     }
-                    setDisplay({ dataUrl: outcome.dataUrl, dimmed: false, bucketIdx: idx, pending: false });
+                    setDisplay((prev) => ({ ...prev, dataUrl: outcome.dataUrl, dimmed: false, bucketIdx: idx, pending: false }));
                     return;
                 case 'defer': {
                     // Pacing floor not met yet — retry via the POOL (never
@@ -1274,21 +1280,21 @@ export function useVideoScrub(
                 case 'busy':
                     // Playback started mid-scrub — yield the display back to
                     // the static thumb (spec §0 "Yield to playback").
-                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
                     setHoverBucket(null);
                     return;
                 case 'retryable':
                     // Restore static (P3-review: the dimmed wrong-position
                     // frame must not stay stuck when the fetch gives up) and
                     // cool down honoring the server's Retry-After.
-                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
                     scrubCooldowns.set(key, {
                         until: Date.now() + (outcome.retryAfterMs ?? SCRUB_RETRY_COOLDOWN_MS),
                         definitive: false,
                     });
                     return;
                 case 'failed':
-                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+                    setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
                     scrubCooldowns.set(key, { until: Date.now() + SCRUB_FAIL_COOLDOWN_MS, definitive: true });
                     return;
                 case 'cancelled':
@@ -1301,9 +1307,14 @@ export function useVideoScrub(
         // requestBucket would otherwise block every future request.
         const settled = attempt;
         const guardedAttempt = async (): Promise<void> => {
+            // netFetching: TRUE for the whole dispatch→settle window (the
+            // timer re-enqueue path runs this too, so defer-retries keep
+            // the line lit). Cleared in the finally on EVERY exit.
+            setDisplay((prev) => (prev.netFetching ? prev : { ...prev, netFetching: true }));
             try {
                 await settled();
             } finally {
+                setDisplay((prev) => (prev.netFetching ? { ...prev, netFetching: false } : prev));
                 // Only clear OUR controller (a newer request may have
                 // replaced the slot after a hard cancel).
                 if (scrubAborters.get(key) === ctl) scrubAborters.delete(key);
@@ -1353,7 +1364,7 @@ export function useVideoScrub(
         }
         cancelScrubJob(folderId, file.id);
         setHoverBucket(null);
-        setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
+        setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
     }, [key, folderId, file.id, stopLoop]);
 
     // Hover-bucket effect: fetch/display each bucket as the loop advances.

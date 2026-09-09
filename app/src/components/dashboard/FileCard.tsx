@@ -182,11 +182,13 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
-                        {/* Scrub fetch in flight: small spinner over the
-                            dimmed frame (per-video loading cue). */}
-                        {scrub.pending && (
-                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                <div className="w-6 h-6 border-2 border-white/25 border-t-white/90 rounded-full animate-spin" />
+                        {/* Network fetch in flight: thin glowing line across
+                            the TOP edge (indeterminate sweep) — the only
+                            loading cue while frames come from Telegram.
+                            Cached/disk buckets never light it. */}
+                        {scrub.netFetching && (
+                            <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden z-[6] pointer-events-none" data-testid="scrub-net-line">
+                                <div className="h-full w-1/3 animate-progress-indeterminate bg-nobuf-primary shadow-[0_0_8px_2px_rgba(29,252,159,0.8)]" />
                             </div>
                         )}
                         {/* No gradient for video cards (spec §2.6.2) — the
