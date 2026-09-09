@@ -213,6 +213,41 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
+    it('slot-freedom: a tick landing on a CACHED bucket never sticks the per-card slot', async () => {
+        // Regression for the live-observed "works once only" deadlock:
+        // requestBucket used to claim the per-card fetch slot
+        // (scrubAborters) BEFORE its cached-bucket/cooldown early-returns.
+        // A tick that hits a cached bucket returned without enqueueing
+        // anything, so the finally-guard never ran — the slot stuck and
+        // every later tick tripped the guard. Preview froze on one frame
+        // on every re-hover of an already-cached card.
+        const gates = Array.from({ length: 8 }, () => deferred<void>());
+        let call = 0;
+        vi.stubGlobal('fetch', vi.fn(() => {
+            const g = gates[call++] ?? gates[gates.length - 1];
+            return (async () => {
+                await g.promise;
+                return { ok: true, status: 200, blob: async () => new Blob(['f'], { type: 'image/jpeg' }) };
+            })();
+        }));
+        const h = renderScrub(makeFile({ id: 31 }), 100, true, true);
+        // First hover: fetch bucket 0 and let it LAND (cached).
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(call).toBe(1));
+        gates[0].resolve();
+        await vi.waitFor(() => expect(h.last().scrub.bucketIdx).toBe(0));
+        // Leave while hovering (the normal end of a preview).
+        act(() => h.last().handlers.onScrubEnd());
+        // Re-hover: tick 0 lands on the CACHED bucket 0 — the buggy code
+        // claimed the slot before that early-return and stuck it forever.
+        act(() => h.last().handlers.onHoverStart());
+        await vi.advanceTimersByTimeAsync(700);
+        // The next tick (bucket 1, uncached) MUST still be able to fetch.
+        await vi.waitFor(() => expect(call).toBe(2));
+        gates.forEach((g) => g.resolve());
+        h.unmount();
+    });
+
     it('restore-to-static: onScrubEnd clears the display', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 4 }), 100, true, true);

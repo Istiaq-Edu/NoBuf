@@ -1091,10 +1091,6 @@ export function useVideoScrub(
         // (same pace as display) lets each fetch complete. Hover-end still
         // aborts hard.
         if (scrubAborters.has(key)) return; // a fetch for this card is already in flight — the loop will re-request the bucket it lands on
-        const ctl = new AbortController();
-        scrubAborters.set(key, ctl);
-        const nonce = ++fetchNonce.current;
-
         // Dim-then-exact (spec §2.5): nearest cached bucket shows instantly
         // at 40% dim + blur while the exact bucket is pending; if the exact
         // is already cached, show it un-dimmed immediately. This display
@@ -1124,6 +1120,17 @@ export function useVideoScrub(
         // only: cached buckets above display regardless of cooldown state.
         const cd = scrubCooldownState(key);
         if (cd.active) return;
+
+        // Claim the per-card fetch slot ONLY now — a real fetch is about to
+        // be enqueued (its finally-guard releases the slot on every exit).
+        // Claiming before the cached-bucket/cooldown early-returns above
+        // STICKS the slot forever: those returns never enqueue anything,
+        // so the finally never runs, and every later tick trips the guard.
+        // Symptom: preview freezes on one frame after any tick lands on a
+        // cached bucket — i.e. every re-hover of an already-hovered card.
+        const ctl = new AbortController();
+        scrubAborters.set(key, ctl);
+        const nonce = ++fetchNonce.current;
 
         // Fetch the exact bucket through the unified pool (scrub mode).
         // Job key carries a nonce: the pool's key-dedupe would otherwise
