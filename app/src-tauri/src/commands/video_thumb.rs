@@ -143,6 +143,15 @@ fn duration_key(folder_id: Option<i64>, message_id: i32) -> String {
     format!("{}:{}", folder_key, message_id)
 }
 
+/// P2-2 fix (review): the video STREAM's own duration (tighter than the
+/// container's — MKV format duration includes trailing audio/tags). Stored
+/// as a `v:`-prefixed entry in the same durations.json map: no schema break,
+/// old files read fine (their v: entries are simply absent), and the flat
+/// f64 map stays f64 (no nested serde change).
+fn video_duration_key(folder_id: Option<i64>, message_id: i32) -> String {
+    format!("v:{}", duration_key(folder_id, message_id))
+}
+
 fn durations_json_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(video_thumb_dir(app)?.join("durations.json"))
 }
@@ -168,6 +177,32 @@ pub fn cached_duration(folder_id: Option<i64>, message_id: i32) -> Option<f64> {
         .lock()
         .ok()
         .and_then(|m| m.get(&duration_key(folder_id, message_id)).copied())
+}
+
+/// Look up the cached VIDEO-STREAM duration (None when unknown). P2-2: lets
+/// the /thumb tail clamp keep the precise per-stream bound on every request,
+/// not just the cache-miss probe that first discovered it.
+pub fn cached_video_duration(folder_id: Option<i64>, message_id: i32) -> Option<f64> {
+    duration_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&video_duration_key(folder_id, message_id)).copied())
+}
+
+/// Record the video-stream duration (best-effort, same atomic write).
+pub fn store_video_duration_global(folder_id: Option<i64>, message_id: i32, seconds: f64) {
+    let key = video_duration_key(folder_id, message_id);
+    {
+        let mut cache = duration_cache().lock().unwrap();
+        if cache.get(&key).copied() == Some(seconds) {
+            return;
+        }
+        cache.insert(key, seconds);
+    }
+    if let Some(app) = duration_app() {
+        let Ok(dir) = video_thumb_dir(app) else { return };
+        persist_durations(&dir);
+    }
 }
 
 /// Record a discovered duration and persist (best-effort, atomic write).
@@ -1090,6 +1125,14 @@ mod tests {
         store_duration_global(Some(100), 451, 463.5);
         store_duration_global(Some(200), 451, 12.25);
         store_duration_global(None, 451, 7.0);
+
+        // P2-2: video-stream duration round-trip — v: entry must not collide
+        // with the container entry and must survive persist+reload.
+        store_video_duration_global(Some(100), 451, 455.25);
+        assert_eq!(cached_duration(Some(100), 451), Some(463.5)); // container intact
+        assert_eq!(cached_video_duration(Some(100), 451), Some(455.25));
+        assert_eq!(cached_video_duration(Some(200), 451), None); // per-folder isolation
+        store_video_duration_global(Some(100), 451, 455.25); // idempotent no-op
 
         assert_eq!(cached_duration(Some(100), 451), Some(463.5));
         assert_eq!(cached_duration(Some(200), 451), Some(12.25));

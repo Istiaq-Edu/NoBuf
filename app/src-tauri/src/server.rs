@@ -8010,10 +8010,13 @@ async fn remux_hover_thumb(
     } else {
         folder_id_str.parse::<i64>().ok()
     };
-    // F3: video-stream duration from the discovery probe (0.0 = unknown).
-    // Written only on the cache-miss probe path; a cached duration implies
-    // a prior probe ran and its stream duration would be re-derivable, so
-    // the clamp falls back to the 0.98 cap alone (still tail-safe).
+    // F3: video-stream duration for the tail clamp (0.0 = unknown).
+    // P2-2 fix (review): the stream duration is now PERSISTED (v: entry in
+    // durations.json) and read on every request — previously it lived only
+    // on the cache-miss probe path, so any card whose /duration ran first
+    // (pre-populating the container cache) or whose second /thumb hit the
+    // cache lost the precise bound forever (tail buckets 502ing with no
+    // self-heal when video < 0.98*container).
     let mut probed_video_duration: f64 = 0.0;
     let discovered_duration: Option<f64> = {
         let cached = crate::commands::video_thumb::cached_duration(folder_id_num, message_id);
@@ -8040,11 +8043,24 @@ async fn remux_hover_thumb(
                 // F3: the video STREAM's own duration (tighter than the
                 // container's — MKV format duration includes trailing
                 // audio/tags the video track doesn't reach). 0.0 = unknown.
-                probed_video_duration = if probed.video_duration > 1.0 { probed.video_duration } else { 0.0 };
+                // P2-2: persist it so later requests keep the tight bound.
+                if probed.video_duration > 1.0 {
+                    probed_video_duration = probed.video_duration;
+                    crate::commands::video_thumb::store_video_duration_global(folder_id_num, message_id, probed.video_duration);
+                }
                 probed_dur
             }
         }
     };
+    // P2-2: on a container-cache HIT, recover the persisted stream duration
+    // (previously: clamp fell back to the 0.98 heuristic alone forever).
+    if probed_video_duration <= 1.0 {
+        if let Some(vd) = crate::commands::video_thumb::cached_video_duration(folder_id_num, message_id) {
+            if vd > 1.0 {
+                probed_video_duration = vd;
+            }
+        }
+    }
 
     let ffmpeg_path = match crate::ffmpeg_util::ensure_ffmpeg() {
         Ok(p) => p,

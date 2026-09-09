@@ -588,6 +588,11 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
         if (!resp.ok) {
             // 502 (no frame) / 504 (timeout) / 400 (zero-size) / others —
             // definitive for this session (spec edge 4 catch-all).
+            // P2-3 fix (review): the attempt still ran ffmpeg against the
+            // /stream input (up to max_bytes pulled through the pipe) —
+            // charge a failure floor so the 30MB/min budget sees it. Without
+            // this, ~20 failing cards ≈ 100MB/30min of unaccounted wire.
+            tierCSpend.push([Date.now(), THUMB_WIRE_FLOOR_STREAM_SRC]);
             outcome = { kind: 'failed' };
             return outcome;
         }
@@ -1324,7 +1329,10 @@ export function useVideoScrub(
                     const retryTimer = setTimeout(() => {
                         pendingScrubRetries.delete(retryId);
                         if (nonce !== fetchNonce.current || ctl.signal.aborted) return;
-                        enqueueGeneration(`${key}#s${idx}#${nonce}#r`, attempt);
+                        // P2-1 fix (review): run the GUARDED attempt so the
+                        // netFetching progress line stays lit for defer-retries
+                        // (raw attempt ran the wire fetch with the line off).
+                        enqueueGeneration(`${key}#s${idx}#${nonce}#r`, guardedAttempt);
                     }, retryDelay);
                     pendingScrubRetries.set(retryId, retryTimer);
                     return;

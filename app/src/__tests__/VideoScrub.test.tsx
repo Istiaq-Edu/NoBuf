@@ -524,6 +524,35 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
+    it("P2-3: failed /thumb attempts charge the failure floor to the budget", async () => {
+        // Regression (review P2-3): !resp.ok (502/504) pulled up to 5MB
+        // through /stream but charged the 30MB/min budget NOTHING. Now every
+        // failed attempt charges THUMB_WIRE_FLOOR_STREAM_SRC.
+        let n = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            n++;
+            return { ok: false, status: 502, headers: { get: () => null }, blob: async () => new Blob() };
+        }));
+        __clearTierCGatesForTests();
+        // 60 failures at the 512KB floor exhaust the 30MB budget exactly;
+        // the 61st must defer (budget gate) rather than dispatch. Clear the
+        // pacing stamps each iteration (frozen fake time would otherwise
+        // defer every call after the first); the budget spend persists.
+        let sawDefer = false;
+        for (let i = 0; i < 61; i++) {
+            __clearTierCGatesForTests();
+            const out = await __fetchTierCForTests({ folderId: 100, messageId: 93, duration: 60, seekTime: 1, scrub: true });
+            if (out.kind === 'defer') {
+                expect(i).toBe(60); // first defer at exactly the 61st call
+                sawDefer = true;
+                break;
+            }
+            expect(out.kind).toBe('failed'); // every dispatched call fails
+        }
+        expect(sawDefer).toBe(true);
+        expect(n).toBe(60); // 60 wire hits, the 61st deferred
+    });
+
     it("F2': stream-sourced frames charge the 512KB wire floor to the budget; cache-sourced charge the JPEG size", async () => {
         // The honest-budget fix: the /thumb response's X-Thumb-Source header
         // decides the charge. 61 stream frames at 512KB floor exhaust the
