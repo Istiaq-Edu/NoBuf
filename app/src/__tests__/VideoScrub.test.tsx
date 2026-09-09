@@ -804,7 +804,7 @@ describe('FileCard video top bar (Phase 4)', () => {
         utils.unmount();
     });
 
-    it('shows the per-video loading spinner while the thumbnail generates', async () => {
+    it('shows the blinking "Thumbnail....." label while the thumbnail generates', async () => {
         // Never resolves: the card stays 'generating' → spinner + ghost icon.
         vi.mocked(invoke).mockImplementation(async (cmd: string) => {
             if (cmd === 'cmd_get_video_thumb') {
@@ -816,8 +816,11 @@ describe('FileCard video top bar (Phase 4)', () => {
         await waitFor(() => {
             expect(utils.container.querySelector('[data-testid="thumb-loading"]')).toBeTruthy();
         });
-        // Icon state has the spinner (not the plain icon branch).
+        // Icon state has the blinking text (not the plain icon branch).
         expect(utils.container.querySelector('img')).toBeNull();
+        const label = utils.container.querySelector('[data-testid="thumb-loading"]');
+        expect(label?.textContent).toContain('Thumbnail');
+        expect(label?.querySelector('.animate-blink')).toBeTruthy();
         utils.unmount();
     });
 });

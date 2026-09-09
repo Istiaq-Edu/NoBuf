@@ -197,7 +197,9 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                 ) : isVideo && videoThumb.status === 'generating' ? (
                     <div className="absolute inset-0 flex flex-col items-center justify-center p-4 gap-3">
                         <FileTypeIcon filename={file.name} size="lg" className="opacity-30" />
-                        <div className="w-6 h-6 border-2 border-nobuf-primary/30 border-t-nobuf-primary rounded-full animate-spin" data-testid="thumb-loading" />
+                        <span data-testid="thumb-loading" className="text-sm font-medium text-nobuf-subtext select-none">
+                            Thumbnail<span className="animate-blink">.....</span>
+                        </span>
                     </div>
                 ) : (
                     <div className="absolute inset-0 flex items-center justify-center p-4">
