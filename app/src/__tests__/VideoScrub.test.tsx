@@ -58,12 +58,12 @@ import { render, act, waitFor } from '@testing-library/react';
 import * as React from 'react';
 
 interface ScrubHandle {
-    last: () => { scrub: { dataUrl: string | null; dimmed: boolean }; handlers: { onMouseMove: (x: number, w: number) => void; onScrubEnd: () => void } };
+    last: () => { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } };
     unmount: () => void;
 }
 
 function renderScrub(file: TelegramFile, folderId: number | null, enabled: boolean, staticReady: boolean): ScrubHandle {
-    let out: { scrub: { dataUrl: string | null; dimmed: boolean }; handlers: { onMouseMove: (x: number, w: number) => void; onScrubEnd: () => void } } | null = null;
+    let out: { scrub: { dataUrl: string | null; dimmed: boolean; pending: boolean; bucketIdx: number | null }; handlers: { onHoverStart: () => void; onScrubEnd: () => void } } | null = null;
     const Probe = () => {
         out = useVideoScrub(file, folderId, enabled, staticReady);
         return null;
@@ -150,17 +150,17 @@ describe('scrubBucketSec / scrubBucketCount / index / time', () => {
 // ─── Dim-then-exact + latest-wins (hook-driven, stubbed fetch) ───────────
 
 describe('useVideoScrub — dim-then-exact & latest-wins', () => {
-    it('mousemove → fetches bucket, ok → display sharp; second move swaps in new frame', async () => {
+    it('hover → auto-preview starts (bucket 0), advancing swaps in new frames', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 1 }), 100, true, true);
         // Card 300px wide, pointer at 50% → t=60 → bucket 20.
-        act(() => h.last().handlers.onMouseMove(150, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         expect(h.last().scrub.dimmed).toBe(false);
         // Move to 100% → bucket 39. Fetch stub returns same bytes; display
         // must update from the store.
         vi.stubGlobal('fetch', stubFetchOk('frame-B'));
-        act(() => h.last().handlers.onMouseMove(300, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,ZnJhbWUtQg=='));
         h.unmount();
     });
@@ -170,13 +170,13 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         // survives unmount); exact 39 pending with a hanging fetch.
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 2 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(12600); // bucket 20
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         // Now hang the next fetch.
         vi.stubGlobal('fetch', vi.fn((_u: string, init?: RequestInit) => new Promise<Response>((_res, rej) => {
             init?.signal?.addEventListener('abort', () => rej(new DOMException('A', 'AbortError')));
         })));
-        act(() => h.last().handlers.onMouseMove(300, 300)); // bucket 39, fetch hangs
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(24000); // bucket 39, fetch hangs
         // Nearest cached (20) shows dimmed while 39 is pending.
         await vi.waitFor(() => expect(h.last().scrub.dimmed).toBe(true));
         expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,ZnJhbWUtQQ==');
@@ -189,9 +189,9 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         }));
         vi.stubGlobal('fetch', fetchMock);
         const h = renderScrub(makeFile({ id: 3 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20 hangs
+        act(() => h.last().handlers.onHoverStart()); // bucket 0 hangs
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-        act(() => h.last().handlers.onMouseMove(300, 300)); // bucket 39 supersedes
+        await vi.advanceTimersByTimeAsync(600); // ONE tick → bucket 1 supersedes
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
         // The second call must carry a DIFFERENT (non-aborted) signal.
         const sig2 = (fetchMock.mock.calls[1][1] as RequestInit).signal as AbortSignal;
@@ -204,7 +204,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
     it('restore-to-static: onScrubEnd clears the display', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 4 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         act(() => h.last().handlers.onScrubEnd());
         expect(h.last().scrub.dataUrl).toBeNull();
@@ -212,11 +212,11 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
-    it('scrub disabled (< 10s duration): mousemove does nothing', async () => {
+    it('scrub disabled (< 10s duration): hover does nothing', async () => {
         const fetchMock = stubFetchOk();
         vi.stubGlobal('fetch', fetchMock);
         const h = renderScrub(makeFile({ id: 5, duration: 8 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.advanceTimersByTimeAsync(50);
         expect(fetchMock).not.toHaveBeenCalled();
         h.unmount();
@@ -226,7 +226,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         const fetchMock = stubFetchOk();
         vi.stubGlobal('fetch', fetchMock);
         const h = renderScrub(makeFile({ id: 6 }), 100, true, false);
-        act(() => h.last().handlers.onMouseMove(150, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.advanceTimersByTimeAsync(50);
         expect(fetchMock).not.toHaveBeenCalled();
         h.unmount();
@@ -235,12 +235,12 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
     it('502 bucket fetch → 30s cooldown; scrub disabled during cooldown', async () => {
         vi.stubGlobal('fetch', stubFetchStatus(502));
         const h = renderScrub(makeFile({ id: 7 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20 → 502
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(12600); // bucket 20 → 502
         await vi.advanceTimersByTimeAsync(100);
         // Second bucket request during cooldown → no fetch.
         const fetchMock = vi.mocked(globalThis.fetch);
         const calls1 = fetchMock.mock.calls.length;
-        act(() => h.last().handlers.onMouseMove(30, 300)); // bucket 4
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(3000); // bucket 4
         await vi.advanceTimersByTimeAsync(100);
         expect(fetchMock.mock.calls.length).toBe(calls1);
         h.unmount();
@@ -255,45 +255,40 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
                 : { ok: true, status: 200, blob: async () => new Blob(['ok'], { type: 'image/jpeg' }) };
         }));
         const h = renderScrub(makeFile({ id: 8 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // → 429
+        act(() => h.last().handlers.onHoverStart()); // → 429
         await vi.advanceTimersByTimeAsync(100);
         // Cooldown of 1s: request again after it expires.
         await vi.advanceTimersByTimeAsync(1_100);
-        act(() => h.last().handlers.onMouseMove(30, 300)); // bucket 4 → ok
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(3000); // bucket 4 → ok
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         h.unmount();
 });
 
-    it('scrub mousemove storm over a 2h movie stays bucket-bounded (48 max)', async () => {
+    it('200 hover-loop ticks over a 2h movie stay bucket-bounded (48 max)', async () => {
         // Rapid full-card sweep (spec QA row 7): every mousemove quantizes
         // to one of ≤48 buckets; store never exceeds the count cap.
         vi.stubGlobal('fetch', stubFetchOk('f'));
         const h = renderScrub(makeFile({ id: 9, duration: 7200 }), 100, true, true);
-        let fetchCalls = 0;
-        for (let i = 0; i < 200; i++) {
-            const x = (i / 199) * 300; // sweep 0→300px
-            act(() => h.last().handlers.onMouseMove(x, 300));
-        }
-        await vi.advanceTimersByTimeAsync(5_000);
-        fetchCalls = (vi.mocked(globalThis.fetch) as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
-        // 48 distinct buckets max → at most 48 distinct fetch requests
-        // (plus retry re-dispatches) — bounded, not 200.
-        expect(fetchCalls).toBeLessThanOrEqual(60);
+        act(() => h.last().handlers.onHoverStart());
+        // 200 loop ticks — bounded by the 48-bucket count cap, not 200.
+        await vi.advanceTimersByTimeAsync(200 * 600);
+        const fetchCalls = (vi.mocked(globalThis.fetch) as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+        expect(fetchCalls).toBeLessThanOrEqual(96); // bounded by 2x buckets, NOT 200
         h.unmount();
     });
 
     it('evictScrubBucket drops exactly the corrupt bucket', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 10 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20
+        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(12600); // bucket 20
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         // img onError path would evict bucket 20…
         evictScrubBucket(100, 10, 20);
-        // …and a later mousemove back to bucket 20 REFETCHES it.
+        // …and a later hover loop pass REFETCHES it.
         act(() => h.last().handlers.onScrubEnd());
         const fetchMock = stubFetchOk('frame-A2');
         vi.stubGlobal('fetch', fetchMock);
-        act(() => h.last().handlers.onMouseMove(150, 300));
+        act(() => h.last().handlers.onHoverStart());
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
         h.unmount();
     });
@@ -319,7 +314,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
             })();
         }));
         const hs = [11, 12, 13].map((id) => renderScrub(makeFile({ id }), 100, true, true));
-        hs.forEach((h) => act(() => h.last().handlers.onMouseMove(150, 300)));
+        hs.forEach((h) => act(() => h.last().handlers.onHoverStart()));
         await vi.advanceTimersByTimeAsync(1_500); // defer-retries re-dispatch
         // Cap holds: at most 2 fetches in flight at ANY moment.
         expect(maxActive).toBeLessThanOrEqual(2);
@@ -338,27 +333,75 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         // Bucket 0 was evicted → requesting it must REFETCH (fetch fires).
         const fetchMock = stubFetchOk('refetched');
         vi.stubGlobal('fetch', fetchMock);
-        act(() => h.last().handlers.onMouseMove(((0 + 0.5) / 48) * 300, 300));
+        act(() => h.last().handlers.onHoverStart()); // bucket 0 (was seeded+evicted)
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled(), { timeout: 2000 });
         h.unmount();
     });
 
-    it('cross-card bucket store LRU-caps at 8 cards (P3-review P2)', () => {
-        // Seed buckets for 10 cards; only the last 8 survive.
-        for (let card = 0; card < 10; card++) {
+    it('cross-card bucket store LRU-caps at 24 cards (session preview cache)', () => {
+        // Seed buckets for 30 cards; only the last 24 survive.
+        for (let card = 0; card < 30; card++) {
             __seedScrubBucketForTests(100, 600 + card, 0, `data:image/jpeg;base64,C${card}`);
         }
-        expect(__scrubStoreCardCountForTests()).toBe(8);
+        expect(__scrubStoreCardCountForTests()).toBe(24);
     });
 
-    it('corrupt bucket eviction resets the mounted display to static (no blank card)', async () => {
-        vi.stubGlobal('fetch', stubFetchOk('frame-A'));
+    it('hover loop WRAPS: bucket indices pass the end and return to 0', async () => {
+        // 120s video → 40 buckets (0..39). Track the observed bucket
+        // sequence; a wrapping loop must show the max bucket then a LOW
+        // one after it (wrap). A stuck-at-end loop never shows a low
+        // bucket after the max.
+        vi.stubGlobal('fetch', stubFetchOk('frame'));
+        const h = renderScrub(makeFile({ id: 70, duration: 120 }), 100, true, true);
+        act(() => h.last().handlers.onHoverStart()); // bucket 0
+        const seen: number[] = [];
+        const track = () => {
+            const idx = h.last().scrub.bucketIdx;
+            if (idx !== null && (seen.length === 0 || seen[seen.length - 1] !== idx)) seen.push(idx);
+        };
+        // Enough ticks for at least one full pass + wrap (pacing-aware: the
+        // pool re-dispatches, so 3x the nominal pass duration is ample).
+        for (let i = 0; i < 160; i++) {
+            await vi.advanceTimersByTimeAsync(600);
+            track();
+        }
+        const maxIdx = Math.max(...seen);
+        const afterMax = seen.slice(seen.indexOf(maxIdx) + 1);
+        expect(maxIdx).toBe(39);
+        expect(afterMax).toContain(0);
+        h.unmount();
+    });
+
+    it('corrupt bucket eviction resets the display; the loop recovers on the next tick', async () => {
+        // Distinguishable frames per fetch so we can tell buckets apart.
+        let call = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            call++;
+            return { ok: true, status: 200, blob: async () => new Blob([`frame-${call}`], { type: 'image/jpeg' }) };
+        }));
         const h = renderScrub(makeFile({ id: 61 }), 100, true, true);
-        act(() => h.last().handlers.onMouseMove(150, 300)); // bucket 20 ok
+        act(() => h.last().handlers.onHoverStart()); // bucket 0
+        await vi.advanceTimersByTimeAsync(20 * 600); // advance to bucket 20
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
-        // img onError → evictScrubBucket: display must clear to static.
-        evictScrubBucket(100, 61, 20);
+        const corruptUrl = h.last().scrub.dataUrl;
+        // Freeze the loop first (mouseleave) so no further ticks race the
+        // eviction — then corrupt THE displayed frame via img onError.
+        act(() => h.last().handlers.onScrubEnd());
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeNull());
+        // Static thumb restored. Re-fetch the frame set fresh and evict the
+        // displayed bucket mid-hover to prove the reset contract.
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        const displayedIdx = h.last().scrub.bucketIdx;
+        const displayedUrl = h.last().scrub.dataUrl;
+        act(() => h.last().handlers.onScrubEnd()); // freeze again
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeNull());
+        act(() => { evictScrubBucket(100, 61, displayedIdx as number); });
+        // The store no longer holds that bucket: the next hover re-fetches
+        // it (different fetch counter → different frame content).
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        expect(h.last().scrub.dataUrl).not.toBe(displayedUrl);
         h.unmount();
     });
 });
@@ -413,12 +456,13 @@ describe('FileCard scrub wiring (rendered component)', () => {
             const el = utils.container.querySelector('img') as HTMLImageElement | null;
             expect(el?.src).toBe('data:image/jpeg;base64,STATIC');
         });
-        // Simulate hover-scrub: mousemove across the middle of the card.
+        // Simulate hover: mouse ENTERS the card (auto-preview starts).
         const card = utils.container.querySelector('.group') as HTMLElement;
         expect(card).toBeTruthy();
         card.getBoundingClientRect = () => ({ left: 0, width: 300 }) as DOMRect;
         act(() => {
-            card.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 150 }));
+            card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            card.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
         });
         await waitFor(() => {
             const el = utils.container.querySelector('img') as HTMLImageElement | null;

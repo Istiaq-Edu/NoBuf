@@ -59,9 +59,10 @@ export const SCRUB_MAX_BUCKETS = 48;
 /** Per-card bucket store cap, FIFO (spec frontend-P2). Defensive: the
  * 48-bucket COUNT cap already bounds distinct indices below this. */
 export const SCRUB_BUCKET_STORE_CAP = 64;
-/** Max CARDS holding bucket stores (P3-review: the outer map was unbounded
- * — ~25-70MB retention across a 50-video scrub session). LRU-evicted. */
-export const SCRUB_BUCKET_STORE_CARD_CAP = 8;
+/** Max CARDS holding bucket stores (session-long cache for the hover
+ * auto-preview — the primary preview mode now, so the cap is generous;
+ * ~48 frames × ~15KB × 24 cards ≈ 17MB worst case). LRU-evicted. */
+export const SCRUB_BUCKET_STORE_CARD_CAP = 24;
 /** Scrub fetch definitive-failure cooldown (per-kind mark, spec edge 3). */
 export const SCRUB_FAIL_COOLDOWN_MS = 30_000;
 /** Scrub retryable (429/503/network) default cooldown — overridden by the
@@ -960,14 +961,18 @@ export function evictScrubBucket(
 }
 
 /**
- * Hover mouse-scrub for one video card (spec §2.5, Phase 3).
+ * Hover auto-preview for one video card (user revision of Phase 3: glide-
+ * scrub REPLACED by hover-to-preview).
  *
- * `onMouseMove(x, cardWidth)`: x is the pointer position RELATIVE to the
- * card (caller computes clientX − rect.left); quantize to a bucket, display
- * nearest cached bucket dimmed (if any), fetch the exact bucket via tier-C
- * scrub mode (300ms floor, latest-wins abort, no disk write).
- * `onScrubEnd()`: restore-to-static (mouseleave + dragend + pointerdown).
- * Cooldowns per kind; playback pause applies.
+ * `onHoverStart()`: begin the auto-advance loop — the preview steps
+ * through the video's buckets sequentially (0→47→0…, wrapping) on an
+ * interval until the mouse leaves. Mouse POSITION is ignored (no glide
+ * needed; the card IS a mini player while hovered). Frames fetch ahead
+ * through the unified pool (300ms floor, latest-wins abort, no disk
+ * write) and land in the SESSION-long bucket store — re-hovering any
+ * video later is instant until the app closes.
+ * `onScrubEnd()`: stop the loop + restore-to-static (mouseleave +
+ * dragend + pointerdown). Cooldowns per kind; playback pause applies.
  */
 export function useVideoScrub(
     file: TelegramFile,
@@ -977,7 +982,7 @@ export function useVideoScrub(
 ): {
     scrub: ScrubDisplayState;
     handlers: {
-        onMouseMove: (x: number, cardWidth: number) => void;
+        onHoverStart: () => void;
         onScrubEnd: () => void;
     };
 } {
@@ -1005,20 +1010,51 @@ export function useVideoScrub(
     const canScrub = enabled && staticReady && scrubBucketCount(duration) > 0;
 
     const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
-    // Latest bucket the user is hovering (display source of truth).
+    // The auto-advance loop's current bucket (display source of truth);
+    // null = not hovering (static thumb shown).
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
     const fetchNonce = useRef(0);
+    // The interval driving the auto-advance loop (null when idle).
+    const loopTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+    // Hover-active flag: set on hover start, cleared SYNCHRONOUSLY on
+    // scrub-end/reset — guards the hover-bucket effect against straggler
+    // ticks whose setHoverBatch lands after the end call (React state
+    // batching could otherwise fire requestBucket post-restore, leaving a
+    // frame displayed after the mouse left).
+    const hovering = useRef(false);
+    // Auto-advance cadence: one bucket per tick. 48 buckets ≈ 29s per full
+    // loop at 600ms — relaxed enough that the pool's 300ms floor keeps the
+    // fetch pipeline ahead of the display.
+    const HOVER_STEP_MS = 600;
+
+    const stopLoop = useCallback(() => {
+        if (loopTimer.current !== null) {
+            clearInterval(loopTimer.current);
+            loopTimer.current = null;
+        }
+    }, []);
+
+    // Loop hygiene: never leak an interval across unmount/re-mount.
+    useEffect(() => {
+        return () => stopLoop();
+    }, [stopLoop]);
 
     // Corrupt-bucket reset registration: evictScrubBucket fires these so
     // the display drops the broken frame instead of blanking the card.
+    // Comprehensive reset: the loop STOPS (an in-flight pipeline feeding a
+    // corrupt frame must not immediately re-populate the display), the
+    // fetch aborts, and the next hover restarts the preview fresh.
     useEffect(() => {
         if (!enabled) return;
         return registerScrubReset(key, () => {
+            hovering.current = false;
+            stopLoop();
             fetchNonce.current++;
+            cancelScrubJob(folderId, file.id);
             setHoverBucket(null);
             setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
         });
-    }, [key, enabled]);
+    }, [key, enabled, folderId, file.id, stopLoop]);
 
     // Abort the in-flight scrub fetch + disarm defer-retry timers when the
     // card unmounts (spec §2.8: scrub abort on unmount).
@@ -1159,24 +1195,27 @@ export function useVideoScrub(
         enqueueGeneration(scrubJobKey, attempt);
     }, [key, folderId, file.id, duration]);
 
-    const onMouseMove = useCallback((x: number, cardWidth: number) => {
+    const onHoverStart = useCallback(() => {
         if (!canScrub) return;
-        if (cardWidth <= 0) return;
         if (duration === undefined) return;
-        // Card width = timeline: relative x → fractional → media time → bucket
-        // (`duration` = effective listing ?? discovered).
-        const frac = Math.min(Math.max(x / cardWidth, 0), 1);
-        const t = frac * duration;
-        const idx = scrubBucketIndex(duration, t);
-        if (idx < 0) return;
-        // setState only when the index CHANGES (mousemove fires at input-
-        // device frequency — this is the re-render gate).
-        setHoverBucket((prev) => (prev === idx ? prev : idx));
+        const n = scrubBucketCount(duration);
+        if (n <= 0) return;
+        // Already looping — nothing to do.
+        if (loopTimer.current !== null) return;
+        hovering.current = true;
+        // Step 0 immediately (the first frame of the preview), then advance
+        // on the interval, WRAPPING at the end (loop-forever semantics).
+        setHoverBucket(0);
+        loopTimer.current = setInterval(() => {
+            setHoverBucket((prev) => (prev === null ? 0 : (prev + 1) % n));
+        }, HOVER_STEP_MS);
     }, [canScrub, duration]);
 
     const onScrubEnd = useCallback(() => {
-        // Restore-to-static (spec frontend-P1): mouseleave + dragend +
-        // pointerdown all route here.
+        // Restore-to-static (mouseleave + dragend + pointerdown all route
+        // here): stop the loop, disarm retry timers, abort in-flight.
+        hovering.current = false;
+        stopLoop();
         fetchNonce.current++;
         // Disarm THIS card's defer-retry timers + abort the in-flight fetch.
         const prefix = `${key}:`;
@@ -1189,17 +1228,19 @@ export function useVideoScrub(
         cancelScrubJob(folderId, file.id);
         setHoverBucket(null);
         setDisplay({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false });
-    }, [key, folderId, file.id]);
+    }, [key, folderId, file.id, stopLoop]);
 
-    // Hover-bucket effect: fetch the bucket whenever it changes (and once
-    // on scrub start when the first mousemove lands).
+    // Hover-bucket effect: fetch/display each bucket as the loop advances.
+    // The `hovering` ref gates stragglers: a tick's setHoverBucket landing
+    // after scrub-end (state batching) must NOT re-arm a fetch.
     useEffect(() => {
         if (!canScrub || hoverBucket === null) return;
+        if (!hovering.current) return;
         requestBucket(hoverBucket);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [hoverBucket, canScrub]);
 
-    return { scrub: display, handlers: { onMouseMove, onScrubEnd } };
+    return { scrub: display, handlers: { onHoverStart, onScrubEnd } };
 }
 
 export interface VideoCardThumbState {

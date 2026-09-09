@@ -145,11 +145,9 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                     scrubHandlers.onScrubEnd();
                     if (onDragEnd) onDragEnd();
                 }}
-                onMouseMove={(e: React.MouseEvent) => {
+                onMouseEnter={() => {
                     if (!isVideo) return;
-                    const rect = cardRef.current?.getBoundingClientRect();
-                    if (!rect) return;
-                    scrubHandlers.onMouseMove(e.clientX - rect.left, rect.width);
+                    scrubHandlers.onHoverStart();
                 }}
                 onMouseLeave={scrubHandlers.onScrubEnd}
                 onPointerDown={scrubHandlers.onScrubEnd}
