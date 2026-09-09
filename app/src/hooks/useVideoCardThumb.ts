@@ -42,6 +42,11 @@ export const THUMB_FETCH_MIN_INTERVAL_MS = 300;
 export const THUMB_TIER_C_PACING_MS = 1500;
 /** Rolling tier-C byte budget per minute (spec edge-P1). */
 export const THUMB_TIER_C_BUDGET_BYTES_PER_MIN = 30 * 1024 * 1024;
+/** F2': minimum wire cost charged for a stream-sourced /thumb frame. A
+ * network seek pulls at least one Telegram chunk (~512KB) through the
+ * serialized download pipe; the JPEG blob (2-8KB) alone under-counts the
+ * real transfer by 2-3 orders of magnitude. */
+export const THUMB_WIRE_FLOOR_STREAM_SRC = 512 * 1024;
 /** Backoff for retryable tier-C failures (503/429/network). */
 export const TIER_C_RETRY_DELAY_MS = 30_000;
 /** Max retryable attempts per key before the session-failed mark. */
@@ -271,6 +276,8 @@ export function __resetThumbModuleForTests(): void {
     scrubAborters.clear();
     for (const set of scrubResetTriggers.values()) set.clear();
     scrubResetTriggers.clear();
+    diskHydratedKeys.clear();
+    diskHydrating.clear();
 }
 
 function pumpQueue(): void {
@@ -567,7 +574,19 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
             outcome = { kind: 'failed' };
             return outcome;
         }
-        tierCSpend.push([Date.now(), blob.size]);
+        // F2': charge the budget the REAL wire cost when the frame came from
+        // the /stream input (backend X-Thumb-Source header). The JPEG blob
+        // (2-8KB) under-counts by 2-3 orders of magnitude — a stream-sourced
+        // seek pulls at least one Telegram chunk (~512KB minimum) through
+        // the serialized download pipe. Old accounting: a 48-bucket pass
+        // "spent" 118KB vs ~60-100MB real — the 30MB/min budget NEVER bound.
+        // Floor applies only to stream-sourced frames; cache-sourced
+        // (local-file) frames cost what the JPEG weighs.
+        const srcHdr = resp.headers?.get?.('x-thumb-source');
+        const wireCost = srcHdr === 'stream'
+            ? Math.max(blob.size, THUMB_WIRE_FLOOR_STREAM_SRC)
+            : blob.size;
+        tierCSpend.push([Date.now(), wireCost]);
         // Duration discovery: /thumb ffprobes the container when the listing
         // had no duration (self-uploaded files) and reports X-Video-Duration.
         const durHdr = resp.headers?.get?.('x-video-duration');
@@ -580,9 +599,9 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
             fr.onerror = () => reject(fr.error);
             fr.readAsDataURL(blob);
         });
-        // Persist via the backend command (atomic write + prune). Scrub
-        // frames are NOT persisted — only the static thumb owns the disk
-        // file; buckets live in the per-card store.
+        // Persist via the backend command (atomic write + prune). STATIC
+        // thumbs go through cmd_cache_video_thumb here; scrub BUCKETS
+        // persist via persistScrubBucket in the scrub ok-path (F4).
         if (!ctx.scrub) {
             try {
                 const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
@@ -769,6 +788,65 @@ function storeBucket(key: string, idx: number, dataUrl: string): void {
         scrubBuckets.delete(lru);
         scrubCooldowns.delete(lru);
     }
+}
+
+// ─── F4: disk persistence for scrub buckets ───────────────────────────────
+// Bucket JPEGs persist to the same disk LRU as static thumbs (backend
+// cmd_cache_scrub_bucket / cmd_get_scrub_buckets, `{folder}_{msg}_b{idx}.jpg`)
+// so a restart rehydrates the preview instantly instead of refetching every
+// frame at network cost. Hydration is one IPC per card per session.
+
+/** Keys already hydrated from disk this session (one IPC per card). */
+const diskHydratedKeys = new Set<string>();
+/** Keys currently hydrating (dedupe concurrent hovers). */
+const diskHydrating = new Set<string>();
+
+/** Persist one bucket frame to the disk LRU (best-effort, fire-and-forget). */
+function persistScrubBucket(folderId: number | null | undefined, messageId: number, idx: number, dataUrl: string): void {
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) return;
+    const b64 = dataUrl.slice(comma + 1);
+    void invoke('cmd_cache_scrub_bucket', {
+        messageId,
+        folderId: folderId ?? null,
+        bucketIdx: idx,
+        jpegB64: b64,
+    }).catch(() => { /* best-effort: disk full / vault-locked — session cache still works */ });
+}
+
+/** Hydrate the session bucket store from the disk LRU (once per key per
+ * session). Returns a promise that settles when hydration is done (or
+ * immediately when already hydrated/failed) — the caller may await it to
+ * avoid racing the first display frame against the disk read. Network
+ * fetches fill anything the disk doesn't have. */
+function hydrateScrubBucketsFromDisk(key: string, folderId: number | null | undefined, messageId: number): Promise<void> {
+    if (diskHydratedKeys.has(key) || diskHydrating.has(key)) {
+        return Promise.resolve();
+    }
+    if (scrubBuckets.has(key) && (scrubBuckets.get(key)?.size ?? 0) > 0) {
+        // Already populated this session — nothing to hydrate.
+        diskHydratedKeys.add(key);
+        return Promise.resolve();
+    }
+    diskHydrating.add(key);
+    return invoke<Array<{ bucket_idx: number; data_url: string }>>('cmd_get_scrub_buckets', {
+        messageId,
+        folderId: folderId ?? null,
+    }).then((entries) => {
+        if (entries && entries.length > 0) {
+            for (const e of entries) {
+                // Don't clobber newer session frames (none expected here, but
+                // the guard is free).
+                if (!scrubBuckets.get(key)?.has(e.bucket_idx)) {
+                    storeBucket(key, e.bucket_idx, e.data_url);
+                }
+            }
+        }
+    }).catch(() => { /* vault-locked / IPC failure — fall through to network */ })
+    .finally(() => {
+        diskHydrating.delete(key);
+        diskHydratedKeys.add(key);
+    });
 }
 
 /** Nearest cached bucket to `idx` (dim-then-exact's dim source); the exact
@@ -1151,13 +1229,23 @@ export function useVideoScrub(
                 externalSignal: ctl.signal,
                 scrub: true,
             });
+            // F1: STORE the frame before any staleness guard. The transfer
+            // was fully paid; the bucket belongs to the CARD, not to this
+            // hover — a frame landing after scrub-end (or superseded by a
+            // later bucket) still populates the session cache so the next
+            // hover serves it instantly (was: discarded on nonce mismatch,
+            // ~2 duplicate refetches per long-video session observed live).
+            if (outcome.kind === 'ok') {
+                storeBucket(key, idx, outcome.dataUrl);
+                // F4: persist to the disk LRU (survives restarts). Best-effort.
+                persistScrubBucket(folderId, file.id, idx, outcome.dataUrl);
+            }
             // Stale response: a newer bucket request or scrub-end superseded
-            // this one — apply nothing.
+            // this one — apply nothing to the DISPLAY (cache above is kept).
             if (nonce !== fetchNonce.current) return;
             if (ctl.signal.aborted) return;
             switch (outcome.kind) {
                 case 'ok':
-                    storeBucket(key, idx, outcome.dataUrl);
                     scrubCooldowns.delete(key);
                     if (outcome.duration !== undefined) {
                         // Only adopt when the listing had nothing better —
@@ -1231,13 +1319,22 @@ export function useVideoScrub(
         if (n <= 0) return;
         // Already looping — nothing to do.
         if (loopTimer.current !== null) return;
+        // F4: rehydrate from the disk LRU on the first hover of the session,
+        // AWAITED before the first step so disk-cached frames display
+        // instantly instead of losing a race to a network fetch of the same
+        // bucket (no-op once hydrated; session cache takes precedence).
         hovering.current = true;
-        // Step 0 immediately (the first frame of the preview), then advance
-        // on the interval, WRAPPING at the end (loop-forever semantics).
-        setHoverBucket(0);
-        loopTimer.current = setInterval(() => {
-            setHoverBucket((prev) => (prev === null ? 0 : (prev + 1) % n));
-        }, HOVER_STEP_MS);
+        void hydrateScrubBucketsFromDisk(key, folderId, file.id).finally(() => {
+            // Re-check: the hover may have ended while hydrating.
+            if (!hovering.current) return;
+            if (loopTimer.current !== null) return; // loop already running
+            const n2 = scrubBucketCount(duration);
+            if (n2 <= 0) return;
+            setHoverBucket(0);
+            loopTimer.current = setInterval(() => {
+                setHoverBucket((prev) => (prev === null ? 0 : (prev + 1) % n2));
+            }, HOVER_STEP_MS);
+        });
     }, [canScrub, duration]);
 
     const onScrubEnd = useCallback(() => {

@@ -38,6 +38,8 @@ fn main() {
                 "cmd_get_thumbnail",
                 "cmd_get_video_thumb",
                 "cmd_cache_video_thumb",
+                "cmd_get_scrub_buckets",
+                "cmd_cache_scrub_bucket",
                 "cmd_get_stream_info",
                 "cmd_probe_upload_route",
                 "cmd_cancel_transfer",

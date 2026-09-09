@@ -24,6 +24,7 @@ import {
     __resetThumbModuleForTests,
     __resetTierCEnabledForTests,
     __clearTierCGatesForTests,
+    __fetchTierCForTests,
     __seedScrubBucketForTests,
     __scrubStoreCardCountForTests,
     useVideoScrub,
@@ -453,6 +454,128 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         act(() => h.last().handlers.onHoverStart());
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
         expect(h.last().scrub.dataUrl).not.toBe(displayedUrl);
+        h.unmount();
+    });
+
+    it('F1: a frame landing AFTER scrub-end is still stored (no duplicate refetch on re-hover)', async () => {
+        // The wasted-transfer fix: the fetch completes after the mouse left;
+        // the old code discarded it before storeBucket (nonce guard), so the
+        // next hover refetched the same bucket. Observed live: t=648.1 and
+        // t=1203.6 each fetched twice in one session.
+        let release: (() => void) | null = null;
+        let calls = 0;
+        vi.stubGlobal('fetch', vi.fn(() => {
+            calls++;
+            return new Promise<Response>((res) => {
+                release = () => res({ ok: true, status: 200, blob: async () => new Blob(['f'], { type: 'image/jpeg' }) } as unknown as Response);
+            });
+        }));
+        const h = renderScrub(makeFile({ id: 71 }), 100, true, true);
+        act(() => h.last().handlers.onHoverStart()); // bucket 0 fetch hangs
+        await vi.waitFor(() => expect(calls).toBe(1));
+        // Leave BEFORE the fetch resolves (the abort fires but the mocked
+        // fetch resolves regardless — mimics the real race where the frame
+        // lands after scrub-end processed).
+        act(() => h.last().handlers.onScrubEnd());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeNull()); // restored
+        // Frame arrives late.
+        await act(async () => { release!(); });
+        await act(async () => { await Promise.resolve(); });
+        await act(async () => { await Promise.resolve(); });
+        // Re-hover: bucket 0 must come from the SESSION cache — NO second
+        // fetch for bucket 0 (the next fetch would be bucket 1 at the tick
+        // after next, so assert calls stays 1 over one immediate tick).
+        act(() => h.last().handlers.onHoverStart());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(calls).toBe(1); // bucket 0 served from cache, no refetch
+        // And the display shows the stored frame.
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        h.unmount();
+    });
+
+    it("F2': stream-sourced frames charge the 512KB wire floor to the budget; cache-sourced charge the JPEG size", async () => {
+        // The honest-budget fix: the /thumb response's X-Thumb-Source header
+        // decides the charge. 61 stream frames at 512KB floor exhaust the
+        // 30MB/min budget (61 * 512KB = 30.5MB > 30MB); the 62nd defers.
+        // With the OLD blob-size accounting (4KB JPEGs), nothing ever bound.
+        let n = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true, status: 200,
+            headers: { get: (k: string) => (k === 'x-thumb-source' ? 'stream' : null) },
+            blob: async () => new Blob([new Uint8Array(4096)], { type: 'image/jpeg' }),
+        } as unknown as Response)));
+        __clearTierCGatesForTests();
+        // Drive 61 direct fetchTierC calls (scrub mode). Clear the PACING
+        // stamps each iteration (fake time is frozen — the 300ms dispatch
+        // floor would otherwise defer every call after the first); the
+        // budget spend (tierCSpend) is NOT cleared, so only the budget binds.
+        let sawDefer = false;
+        for (let i = 0; i < 61; i++) {
+            __clearTierCGatesForTests();
+            const outcome = await __fetchTierCForTests({
+                folderId: 100,
+                messageId: 555,
+                duration: 3600,
+                seekTime: 60 + i,
+                scrub: true,
+            });
+            if (outcome.kind === 'defer') {
+                // First defer must be at exactly the 61st call (60 calls
+                // charged = 30MB exactly; 61st exceeds → defer).
+                expect(i).toBe(60);
+                sawDefer = true;
+                break;
+            }
+            expect(outcome.kind).toBe('ok');
+        }
+        // VACUOUS-PASS GUARD: without the wire floor (blob-size accounting),
+        // 61 frames charge 244KB and the budget NEVER defers — the old
+        // decorative-budget bug. This assertion is what kills that mutant.
+        expect(sawDefer).toBe(true);
+    });
+
+    it('F4: first hover hydrates buckets from the disk cache (cmd_get_scrub_buckets) and persists fetched frames (cmd_cache_scrub_bucket)', async () => {
+        // Hydration: the disk LRU holds buckets 0 and 1; the first hover
+        // pulls them in via ONE IPC and the loop serves them without fetch.
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === 'cmd_get_scrub_buckets') {
+                return [
+                    { bucket_idx: 0, data_url: 'data:image/jpeg;base64,DISK0' },
+                    { bucket_idx: 1, data_url: 'data:image/jpeg;base64,DISK1' },
+                ];
+            }
+            if (cmd === 'cmd_cache_scrub_bucket') return undefined;
+            return undefined;
+        });
+        let fetchCalls = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            fetchCalls++;
+            return { ok: true, status: 200, blob: async () => new Blob(['NET'], { type: 'image/jpeg' }) } as unknown as Response;
+        }));
+        const h = renderScrub(makeFile({ id: 81 }), 100, true, true);
+        act(() => h.last().handlers.onHoverStart());
+        // Bucket 0 served from disk hydration (no fetch for it).
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,DISK0'));
+        await vi.advanceTimersByTimeAsync(700);
+        // Bucket 1 also from disk.
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,DISK1'));
+        expect(fetchCalls).toBe(0); // nothing hit the network yet
+        await vi.advanceTimersByTimeAsync(700); // bucket 2 — not on disk → fetch
+        await vi.waitFor(() => expect(fetchCalls).toBe(1));
+        // The network frame was persisted to disk.
+        await vi.waitFor(() => {
+            const calls = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'cmd_cache_scrub_bucket');
+            expect(calls.length).toBeGreaterThanOrEqual(1);
+            const [, a] = calls[calls.length - 1] as [string, Record<string, unknown>];
+            expect(a?.bucketIdx).toBe(2);
+        });
+        // Hydration is once per key per session — a re-hover must NOT IPC again.
+        const hydrateCalls = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'cmd_get_scrub_buckets').length;
+        act(() => h.last().handlers.onScrubEnd());
+        act(() => h.last().handlers.onHoverStart());
+        await vi.advanceTimersByTimeAsync(100);
+        const hydrateCallsAfter = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'cmd_get_scrub_buckets').length;
+        expect(hydrateCallsAfter).toBe(hydrateCalls);
         h.unmount();
     });
 });

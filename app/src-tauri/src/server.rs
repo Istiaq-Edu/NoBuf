@@ -32,13 +32,14 @@ use crate::no_window::NoWindow;
 /// it can be unit-tested without spinning up a server.
 pub const MIN_STREAMING_WORKERS: usize = 2;
 pub const MAX_STREAMING_WORKERS: usize = 4;
-const STREAMING_CORS_EXPOSED_HEADERS: [&str; 24] = [
+const STREAMING_CORS_EXPOSED_HEADERS: [&str; 25] = [
     "Content-Range", "Content-Length", "Accept-Ranges", "X-Cache", "X-Reason",
     "X-Mime-Type", "X-Video-Codec", "X-Audio-Codec", "X-Segment-Start-Time",
     "X-Segment-Duration", "X-Segment-End-Time", "X-Next-Byte-Offset",
     "X-Total-File-Size", "X-Actual-Start-Time", "X-Partial", "X-Video-Duration",
     "X-Remuxed", "X-Subs-Format", "X-Subs-Partial", "X-Subs-Unchanged",
     "X-Subs-Coverage", "X-Subs-Frontier", "X-Subs-Island-Bytes", "X-Subs-Island-Filling",
+    "X-Thumb-Source",
 ];
 
 pub fn streaming_worker_count(available_cores: usize) -> usize {
@@ -2994,6 +2995,12 @@ struct StreamProbeResult {
     found_audio: bool,
     video_codec_name: String,
     video_pix_fmt: String,
+    /// Duration of the FIRST VIDEO STREAM (per-stream ffprobe value). MKV
+    /// containers routinely report a format duration LONGER than the video
+    /// track (trailing audio/tags) — seeking past the video track's last
+    /// frame yields "no frame" (-22) 502s on tail hover buckets. This is
+    /// the tighter bound /thumb uses to clamp seeks.
+    video_duration: f64,
     audio_codec_name: String,
     audio_channel_layout: String,
     probed_duration: f64,
@@ -3031,6 +3038,7 @@ impl Default for StreamProbeResult {
             found_audio: false,
             video_codec_name: String::new(),
             video_pix_fmt: String::new(),
+            video_duration: 0.0,
             audio_codec_name: String::new(),
             audio_channel_layout: String::new(),
             probed_duration: 0.0,
@@ -3373,6 +3381,20 @@ fn parse_probe_json(json_str: &str) -> StreamProbeResult {
                     .and_then(|p| p.as_str())
                     .unwrap_or("")
                     .to_string();
+                // Per-stream duration (video track's own length). Format
+                // duration can exceed it (trailing audio/tags in MKV) —
+                // /thumb clamps tail seeks with this tighter bound.
+                if let Some(vs) = stream.get("duration").and_then(|d| d.as_str()) {
+                    if let Ok(vd) = vs.parse::<f64>() {
+                        if vd > 0.0 {
+                            result.video_duration = vd;
+                        }
+                    }
+                } else if let Some(vd) = stream.get("duration").and_then(|d| d.as_f64()) {
+                    if vd > 0.0 {
+                        result.video_duration = vd;
+                    }
+                }
             }
             if codec_type == "audio" && channels > 0 && codec_name != "id3" {
                 // Collect EVERY real audio stream for track selection.
@@ -7728,13 +7750,7 @@ async fn remux_hover_thumb(
         return HttpResponse::BadRequest().body("Unknown file size");
     }
 
-    let t = query.time.unwrap_or(0.0).max(0.0);
-    // Clamp to just inside the known duration (if the frontend sent one) so a
-    // hover at the very end doesn't make ffmpeg seek past EOF and emit nothing.
-    let t = match query.duration {
-        Some(d) if d > 1.0 => t.min(d - 0.5),
-        _ => t,
-    };
+    let t_requested = query.time.unwrap_or(0.0).max(0.0);
 
     // Per-message serialization: one decode at a time. The hover loop retries,
     // so dropping this request loses nothing.
@@ -7792,6 +7808,11 @@ async fn remux_hover_thumb(
     } else {
         folder_id_str.parse::<i64>().ok()
     };
+    // F3: video-stream duration from the discovery probe (0.0 = unknown).
+    // Written only on the cache-miss probe path; a cached duration implies
+    // a prior probe ran and its stream duration would be re-derivable, so
+    // the clamp falls back to the 0.98 cap alone (still tail-safe).
+    let mut probed_video_duration: f64 = 0.0;
     let discovered_duration: Option<f64> = {
         let cached = crate::commands::video_thumb::cached_duration(folder_id_num, message_id);
         match cached {
@@ -7804,17 +7825,21 @@ async fn remux_hover_thumb(
                         "5M",       // moov/cues + a little payload
                         "2000000",  // 2s analyze budget
                         message_id,
-                    ).await.probed_duration
+                    ).await
                 } else {
-                    0.0
+                    StreamProbeResult::default()
                 };
                 // probed_duration is 0.0 on probe failure (the default).
-                let probed: Option<f64> = if probed > 1.0 { Some(probed) } else { None };
-                if let Some(d) = probed {
+                let probed_dur: Option<f64> = if probed.probed_duration > 1.0 { Some(probed.probed_duration) } else { None };
+                if let Some(d) = probed_dur {
                     crate::commands::video_thumb::store_duration_global(folder_id_num, message_id, d);
                     log::info!("[THUMB] msg {}: discovered duration {:.1}s (container probe)", message_id, d);
                 }
-                probed
+                // F3: the video STREAM's own duration (tighter than the
+                // container's — MKV format duration includes trailing
+                // audio/tags the video track doesn't reach). 0.0 = unknown.
+                probed_video_duration = if probed.video_duration > 1.0 { probed.video_duration } else { 0.0 };
+                probed_dur
             }
         }
     };
@@ -7822,6 +7847,32 @@ async fn remux_hover_thumb(
     let ffmpeg_path = match crate::ffmpeg_util::ensure_ffmpeg() {
         Ok(p) => p,
         Err(e) => return HttpResponse::InternalServerError().body(format!("ffmpeg unavailable: {}", e)),
+    };
+
+    // F3 tail-seek clamp: the frontend's duration param (or the container
+    // duration) can EXCEED the video track's decodable range — MKV format
+    // duration counts trailing audio/tags, so a seek at (say) 99.5% of the
+    // container duration lands past the last video frame → ffmpeg -22 "no
+    // frame" → 502 on the final hover buckets (observed: t=8054.8 on msg
+    // 109, bucket 47/48 at 99.5%). Tightest bound wins:
+    //   1. per-stream video duration (probed just above), else
+    //   2. the frontend-supplied duration,
+    // both capped at 98% so the seek window stays clear of EOF truncation.
+    let duration_bound: f64 = {
+        let candidates = [
+            Some(probed_video_duration).filter(|d| *d > 1.0),
+            query.duration.filter(|d| *d > 1.0),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .fold(None::<f64>, |acc, d| Some(match acc { Some(a) => a.min(d), None => d }))
+            .unwrap_or(0.0)
+    };
+    let t = if duration_bound > 1.0 {
+        t_requested.min(duration_bound * 0.98)
+    } else {
+        t_requested
     };
 
     // Output width: default 228 (player seekbar parity), caller-requestable
@@ -7877,6 +7928,12 @@ async fn remux_hover_thumb(
         message_id, t, output.stdout.len(), started.elapsed().as_secs_f32(), is_hdr,
         if input_source.starts_with("http") { "stream" } else { "cache" });
 
+    // F2': source flag so the frontend can charge its tier-C budget the real
+    // wire cost — a stream-sourced frame pulled a range from /stream (the
+    // JPEG size under-counts by 2-3 orders of magnitude), a cache-sourced
+    // one read a local file (JPEG size is the honest cost).
+    let thumb_src = if input_source.starts_with("http") { "stream" } else { "cache" };
+
     // insert_header returns a borrowing CustomResponder; build the whole
     // chain in one expression so the temporaries live to the return.
     match discovered_duration {
@@ -7885,10 +7942,12 @@ async fn remux_hover_thumb(
             .insert_header(("Cache-Control", "max-age=3600"))
             // Round to 3 decimals — header-safe, matches the time= precision.
             .insert_header(("X-Video-Duration", format!("{:.3}", d)))
+            .insert_header(("X-Thumb-Source", thumb_src))
             .body(output.stdout),
         None => HttpResponse::Ok()
             .insert_header(("Content-Type", "image/jpeg"))
             .insert_header(("Cache-Control", "max-age=3600"))
+            .insert_header(("X-Thumb-Source", thumb_src))
             .body(output.stdout),
     }
 }

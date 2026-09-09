@@ -555,6 +555,8 @@ pub fn run() {
             commands::cmd_get_thumbnail,
             commands::cmd_get_video_thumb,
             commands::cmd_cache_video_thumb,
+            commands::cmd_get_scrub_buckets,
+            commands::cmd_cache_scrub_bucket,
             commands::cmd_get_stream_info,
             commands::streaming::cmd_probe_upload_route,
             commands::cmd_cancel_transfer,

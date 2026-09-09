@@ -63,6 +63,51 @@ pub fn video_thumb_filename(folder_id: Option<i64>, message_id: i32) -> String {
     format!("{}_{}.jpg", folder_key, message_id)
 }
 
+/// Disk-cache filename for a scrub-bucket frame (F4): `{folder_key}_{message_id}_b{idx}.jpg`.
+/// Same directory + LRU pool as static thumbs; the `_b{idx}` suffix keeps the
+/// two classes distinct and the `{peer}_` purge prefix covers both (starts_with).
+pub fn scrub_bucket_filename(folder_id: Option<i64>, message_id: i32, bucket_idx: u32) -> String {
+    let folder_key = folder_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "home".to_string());
+    format!("{}_{}_b{}.jpg", folder_key, message_id, bucket_idx)
+}
+
+/// Full disk path for a scrub-bucket frame.
+pub fn scrub_bucket_path(
+    app: &tauri::AppHandle,
+    folder_id: Option<i64>,
+    message_id: i32,
+    bucket_idx: u32,
+) -> Result<std::path::PathBuf, String> {
+    Ok(video_thumb_dir(app)?.join(scrub_bucket_filename(folder_id, message_id, bucket_idx)))
+}
+
+/// True when a cache filename is a scrub-bucket frame (vs static thumb /
+/// durations.json). Pure — pinned by tests.
+pub fn is_scrub_bucket_filename(name: &str) -> bool {
+    // Must end in _b{digits}.jpg — static is {folder}_{msg}.jpg (no _b), so the
+    // separator pattern cannot collide: msg ids are digits only.
+    if let Some(stem) = name.strip_suffix(".jpg") {
+        if let Some(bpos) = stem.rfind("_b") {
+            let digits = &stem[bpos + 2..];
+            return !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+/// Extract the bucket index from a scrub-bucket filename. None when not a
+/// bucket filename. Pure — pinned by tests.
+pub fn scrub_bucket_index_from_name(name: &str) -> Option<u32> {
+    if !is_scrub_bucket_filename(name) {
+        return None;
+    }
+    let stem = name.strip_suffix(".jpg")?;
+    let bpos = stem.rfind("_b")?;
+    stem[bpos + 2..].parse().ok()
+}
+
 // ─── Persisted duration store ─────────────────────────────────────────────
 // Discovered durations (self-uploaded videos lack DocumentAttributeVideo,
 // so the Telegram listing reports null) survive restarts via a sidecar
@@ -676,6 +721,88 @@ pub async fn cmd_cache_video_thumb(
     Ok(())
 }
 
+/// Batch-load ALL disk-cached scrub buckets for one card (F4 hydration): a
+/// single Tauri IPC per card on first hover instead of 48. Returns
+/// `{bucket_idx, data_url}` for every present bucket frame; vault-gated;
+/// mtime-touched (true LRU). Missing dir/entries are an empty vec, never an
+/// error. Static thumbs and durations.json are excluded by filename pattern.
+#[tauri::command]
+pub async fn cmd_get_scrub_buckets(
+    message_id: i32,
+    folder_id: Option<i64>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<ScrubBucketEntry>, String> {
+    if vault_denied(&app_handle, folder_id) {
+        return Err("Vault locked".to_string());
+    }
+    let dir = video_thumb_dir(&app_handle)?;
+    let prefix = format!(
+        "{}_{}_b",
+        folder_id.map(|id| id.to_string()).unwrap_or_else(|| "home".to_string()),
+        message_id
+    );
+    let mut out: Vec<ScrubBucketEntry> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            if !is_scrub_bucket_filename(&name) {
+                continue;
+            }
+            let Some(idx) = scrub_bucket_index_from_name(&name) else { continue };
+            let path = entry.path();
+            if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                    touch_mtime(&path);
+                    out.push(ScrubBucketEntry {
+                        bucket_idx: idx,
+                        data_url: jpeg_data_url(&bytes),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Persist one scrub-bucket frame (F4): written by the frontend after a scrub
+/// fetch lands (post-storeBucket, best-effort from the caller's side). Same
+/// guards as cmd_cache_video_thumb: vault gate, JPEG magic, atomic write,
+/// shared LRU prune.
+#[tauri::command]
+pub async fn cmd_cache_scrub_bucket(
+    message_id: i32,
+    folder_id: Option<i64>,
+    bucket_idx: u32,
+    jpeg_b64: String,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    if vault_denied(&app_handle, folder_id) {
+        return Err("Vault locked".to_string());
+    }
+    let bytes = general_purpose::STANDARD
+        .decode(jpeg_b64.as_bytes())
+        .map_err(|e| format!("Invalid base64: {}", e))?;
+    if bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("Not a JPEG".to_string());
+    }
+    let path = scrub_bucket_path(&app_handle, folder_id, message_id, bucket_idx)?;
+    write_thumb_atomic(&path, &bytes)?;
+    if let Ok(dir) = video_thumb_dir(&app_handle) {
+        prune_video_thumb_cache(&dir);
+    }
+    Ok(())
+}
+
+/// One persisted scrub-bucket frame (cmd_get_scrub_buckets item).
+#[derive(serde::Serialize)]
+pub struct ScrubBucketEntry {
+    pub bucket_idx: u32,
+    pub data_url: String,
+}
+
 /// Purge-prefix for a peer id — derived FROM the filename scheme (single
 /// source of truth) so the two can never drift apart: if the filename format
 /// ever changes, the vault purge changes with it.
@@ -984,6 +1111,58 @@ mod tests {
         assert_eq!(parsed.get("100:451"), Some(&463.5));
         assert_eq!(parsed.get("200:451"), Some(&12.25));
         assert_eq!(parsed.get("home:451"), Some(&7.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_bucket_filenames_are_distinct_from_static() {
+        // Bucket: {folder}_{msg}_b{idx}.jpg — static: {folder}_{msg}.jpg.
+        assert_eq!(scrub_bucket_filename(Some(100), 42, 7), "100_42_b7.jpg");
+        assert_eq!(scrub_bucket_filename(None, 42, 0), "home_42_b0.jpg");
+        // Static names are NOT bucket names (no _b suffix) — the batch-get
+        // glob and the is_bucket predicate must both exclude them.
+        assert!(!is_scrub_bucket_filename("100_42.jpg"));
+        assert!(!is_scrub_bucket_filename("home_42.jpg"));
+        assert!(!is_scrub_bucket_filename("durations.json"));
+        assert!(is_scrub_bucket_filename("100_42_b0.jpg"));
+        assert!(is_scrub_bucket_filename("home_42_b47.jpg"));
+        // Index round-trip.
+        assert_eq!(scrub_bucket_index_from_name("100_42_b7.jpg"), Some(7));
+        assert_eq!(scrub_bucket_index_from_name("home_42_b47.jpg"), Some(47));
+        assert_eq!(scrub_bucket_index_from_name("100_42.jpg"), None);
+    }
+
+    #[test]
+    fn vault_purge_prefix_covers_bucket_files() {
+        // The vault purge matches by {peer}_ prefix (starts_with) — bucket
+        // files share that prefix, so locking the vault must delete them too.
+        // Pin the coupling: a filename-format change that breaks bucket
+        // coverage under the purge fails here.
+        for id in [1i64, 100, -456] {
+            let prefix = purge_prefix_for(id);
+            let bucket_name = scrub_bucket_filename(Some(id), 42, 13);
+            assert!(
+                bucket_name.starts_with(&prefix),
+                "bucket file {} must be covered by purge prefix {}",
+                bucket_name,
+                prefix
+            );
+        }
+    }
+
+    #[test]
+    fn prune_counts_buckets_toward_the_same_bounds() {
+        // Buckets share the static-thumb LRU pool (20MB/1000) — the pruner
+        // only looks at *.jpg, so bucket files must be counted/evicted alike.
+        let dir = std::env::temp_dir().join(format!("nobuf_vt_prune_bk_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("100_42.jpg"), vec![0u8; 64]).unwrap();      // static
+        std::fs::write(dir.join("100_42_b0.jpg"), vec![0u8; 64]).unwrap();   // bucket
+        std::fs::write(dir.join("100_42_b1.jpg"), vec![0u8; 64]).unwrap();   // bucket
+        // Cap at 2 files → oldest-mtime-first eviction leaves exactly 2.
+        prune_video_thumb_cache_with(&dir, 2, u64::MAX);
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, 2, "bucket files must count toward the LRU bound");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

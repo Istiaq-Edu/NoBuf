@@ -59,6 +59,8 @@
     "allow-cmd-get-thumbnail",
     "allow-cmd-get-video-thumb",
     "allow-cmd-cache-video-thumb",
+    "allow-cmd-get-scrub-buckets",
+    "allow-cmd-cache-scrub-bucket",
     "allow-cmd-get-stream-info",
     "allow-cmd-cancel-transfer",
     "allow-cmd-auth-qr-login",

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cmd-cache-scrub-bucket"
+description = "Enables the cmd_cache_scrub_bucket command without any pre-configured scope."
+commands.allow = ["cmd_cache_scrub_bucket"]
+
+[[permission]]
+identifier = "deny-cmd-cache-scrub-bucket"
+description = "Denies the cmd_cache_scrub_bucket command without any pre-configured scope."
+commands.deny = ["cmd_cache_scrub_bucket"]
