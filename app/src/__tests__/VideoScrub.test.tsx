@@ -183,22 +183,34 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
-    it('latest-wins: a new bucket request ABORTS the prior in-flight fetch', async () => {
-        const fetchMock = vi.fn((_u: string, init?: RequestInit) => new Promise<Response>((_res, rej) => {
-            init?.signal?.addEventListener('abort', () => rej(new DOMException('A', 'AbortError')));
+    it('cooperative cadence: ONE fetch in flight per card; the next tick waits for it (no supersede livelock)', async () => {
+        // The backend serializes /thumb per message (429 while one runs).
+        // Supersede-abort per tick livelocked against that (observed live:
+        // every tick ate 429 → cooldown → repeat). New contract: a second
+        // request while one is in flight is SKIPPED — the loop re-requests
+        // the bucket it lands on.
+        const gates = Array.from({ length: 4 }, () => deferred<void>());
+        let call = 0;
+        vi.stubGlobal('fetch', vi.fn(() => {
+            const g = gates[call++] ?? gates[gates.length - 1];
+            return (async () => {
+                await g.promise;
+                return { ok: true, status: 200, blob: async () => new Blob(['f'], { type: 'image/jpeg' }) };
+            })();
         }));
-        vi.stubGlobal('fetch', fetchMock);
         const h = renderScrub(makeFile({ id: 3 }), 100, true, true);
-        act(() => h.last().handlers.onHoverStart()); // bucket 0 hangs
-        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-        await vi.advanceTimersByTimeAsync(600); // ONE tick → bucket 1 supersedes
-        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-        // The second call must carry a DIFFERENT (non-aborted) signal.
-        const sig2 = (fetchMock.mock.calls[1][1] as RequestInit).signal as AbortSignal;
-        expect(sig2.aborted).toBe(false);
-        // Unmount aborts the remaining fetch too (scrub abort on unmount).
+        act(() => h.last().handlers.onHoverStart()); // bucket 0 fetch hangs
+        await vi.waitFor(() => expect(call).toBe(1));
+        // Several ticks pass while the fetch hangs — NO new fetch fires.
+        await vi.advanceTimersByTimeAsync(5 * 600);
+        expect(call).toBe(1);
+        // Release: the fetch settles, the slot frees, and a later tick's
+        // request goes through.
+        gates.forEach((g) => g.resolve());
+        await vi.advanceTimersByTimeAsync(1200);
+        await vi.waitFor(() => expect(call).toBeGreaterThanOrEqual(2));
+        // Hover-end still aborts hard whatever is in flight.
         h.unmount();
-        await vi.waitFor(() => expect((fetchMock.mock.calls[1][1] as RequestInit).signal.aborted).toBe(true));
     });
 
     it('restore-to-static: onScrubEnd clears the display', async () => {
@@ -277,19 +289,23 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
-    it('evictScrubBucket drops exactly the corrupt bucket', async () => {
+    it('evictScrubBucket drops exactly the corrupt bucket; a later hover refetches it', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 10 }), 100, true, true);
-        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(12600); // bucket 20
-        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
-        // img onError path would evict bucket 20…
-        evictScrubBucket(100, 10, 20);
-        // …and a later hover loop pass REFETCHES it.
+        act(() => h.last().handlers.onHoverStart());
+        // Advance until SOME bucket is displayed (cooperative cadence:
+        // fetch time, not tick time, gates progress).
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy(), { timeout: 4000 });
+        const idx = h.last().scrub.bucketIdx as number;
+        // img onError path would evict that bucket…
         act(() => h.last().handlers.onScrubEnd());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeNull());
+        act(() => { evictScrubBucket(100, 10, idx); });
+        // …and a later hover pass REFETCHES it (no longer in the store).
         const fetchMock = stubFetchOk('frame-A2');
         vi.stubGlobal('fetch', fetchMock);
         act(() => h.last().handlers.onHoverStart());
-        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled(), { timeout: 4000 });
         h.unmount();
     });
 

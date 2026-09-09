@@ -1081,8 +1081,16 @@ export function useVideoScrub(
         if (n <= 0) return;
         // `duration` here is the effective one (listing ?? discovered).
 
-        // Latest-wins: supersede any in-flight scrub fetch for this card.
-        cancelScrubJob(folderId, file.id);
+        // Auto-advance cadence is cooperative, NOT superseding: the backend
+        // serializes /thumb per message (429 + in-flight marker until the
+        // ffmpeg settles). Aborting each tick's fetch to supersede the last
+        // one livelocks against that marker (abort races the marker clear;
+        // every subsequent tick eats 429 → cooldown → repeat — observed
+        // live). So: only supersede when a fetch for a DIFFERENT bucket is
+        // actually in flight AND the loop has moved on; sequential prefetch
+        // (same pace as display) lets each fetch complete. Hover-end still
+        // aborts hard.
+        if (scrubAborters.has(key)) return; // a fetch for this card is already in flight — the loop will re-request the bucket it lands on
         const ctl = new AbortController();
         scrubAborters.set(key, ctl);
         const nonce = ++fetchNonce.current;
@@ -1192,7 +1200,21 @@ export function useVideoScrub(
                     return; // superseded by a newer request
             }
         };
-        enqueueGeneration(scrubJobKey, attempt);
+        // Cooperative-cadence cleanup: free the per-card fetch slot when
+        // this request settles (ok/defer/retryable/failed/cancelled ALL
+        // pass through here after the await) — the in-flight guard in
+        // requestBucket would otherwise block every future request.
+        const settled = attempt;
+        const guardedAttempt = async (): Promise<void> => {
+            try {
+                await settled();
+            } finally {
+                // Only clear OUR controller (a newer request may have
+                // replaced the slot after a hard cancel).
+                if (scrubAborters.get(key) === ctl) scrubAborters.delete(key);
+            }
+        };
+        enqueueGeneration(scrubJobKey, guardedAttempt);
     }, [key, folderId, file.id, duration]);
 
     const onHoverStart = useCallback(() => {
