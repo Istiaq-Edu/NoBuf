@@ -1333,6 +1333,9 @@ async fn stream_media(
                 // but no chunk written yet" — see the guard at the loop head.
                 let dl_start_byte_for_guard = dl_start;
                 let mut read_fail_retries: u32 = 0;
+                // Set ONLY on the final read-fail break; gates the post-loop
+                // salvage (review P2-1).
+                let mut read_fail_exhausted = false;
 
                 // Open cache data file for reading (share modes allow concurrent read+write)
                 let mut read_file = match std::fs::File::open(&data_path) {
@@ -1481,13 +1484,23 @@ async fn stream_media(
                                 );
                                 match progress_rx.changed().await {
                                     Ok(()) => { continue; }
-                                    Err(_) => { break; }
+                                    // Writer gone: re-enter the loop head so the
+                                    // main changed() Err arm runs its salvage
+                                    // (deliver remaining contiguous bytes) and
+                                    // breaks there — instead of skipping it.
+                                    Err(_) => { continue; }
                                 }
                             } else {
                                 log::error!(
                                     "[PREBUFFER] COORDINATOR: Cache read failed for msg {} at offset {} after {} retries: {}",
                                     subscriber_msg, read_offset, SUBSCRIBER_MAX_READ_RETRIES, e
                                 );
+                                // STORM FIX (review P2-1): do NOT just break —
+                                // deliver ALL contiguous cached bytes from read_offset
+                                // (same salvage as the writer-dropped path), so the
+                                // client gets a short-but-real body instead of a
+                                // zero-byte 206 that forces a full re-download.
+                                read_fail_exhausted = true;
                                 break;
                             }
                         }
@@ -1503,6 +1516,45 @@ async fn stream_media(
 
                 log::info!("[PREBUFFER] COORDINATOR: Subscriber for msg {} range {}-{} completed (bytes_remaining={})",
                     subscriber_msg, subscriber_start, subscriber_end, bytes_remaining);
+
+                // STORM FIX (review P2-1): final read-fail salvage. If the
+                // loop exited via the read-fail break (not the normal
+                // all-served path), deliver whatever contiguous cached bytes
+                // remain, mirroring the writer-dropped salvage inside the
+                // loop. Without this the subscriber ends with nothing
+                // delivered → zero/short 206 → client full-range retry →
+                // <5MB bootstrap → fresh Telegram download (the livelock).
+                if read_fail_exhausted {
+                    let _lock = cache_mgr_clone.lock_meta(subscriber_msg).await;
+                    let meta = cache_mgr_clone.load_meta(subscriber_msg);
+                    drop(_lock);
+                    if let Some(meta) = meta {
+                        let max_cached_end = meta.cached_ranges.iter()
+                            .filter(|&(s, _)| *s <= read_offset)
+                            .map(|&(_, e)| e)
+                            .max()
+                            .unwrap_or(0);
+                        if max_cached_end >= read_offset {
+                            let available_end = max_cached_end.min(subscriber_end);
+                            let read_len = (available_end - read_offset + 1) as usize;
+                            use std::io::Read;
+                            read_file.seek(SeekFrom::Start(read_offset)).ok();
+                            let mut buf = vec![0u8; read_len];
+                            match read_file.read_exact(&mut buf) {
+                                Ok(()) => {
+                                    let data_path = cache_mgr_clone.data_path(subscriber_msg);
+                                    rewrite_ts_stream_in_buf(&mut buf, read_offset, &cache_mgr_clone, subscriber_msg, Some(&data_path));
+                                    bytes_remaining -= read_len as u64;
+                                    read_offset += read_len as u64;
+                                    yield Ok::<_, actix_web::Error>(web::Bytes::from(buf));
+                                }
+                                Err(e) => {
+                                    log::error!("[PREBUFFER] COORDINATOR: Final salvage read failed for msg {}: {}", subscriber_msg, e);
+                                }
+                            }
+                        }
+                    }
+                }
             };
 
             if is_partial {
@@ -1855,6 +1907,13 @@ async fn stream_media(
             };
 
             let mut cache_file_mut = cache_file_opt;
+            // STORM FIX (review P2-2): when the cache file could not be
+            // opened, bytes never hit disk — publishing meta ranges and
+            // progress for them advertises-but-unwritten data. Subscribers
+            // then read_exact on holes → zero-byte 206 → full re-download.
+            // Track write success per chunk; skip meta/progress publish on
+            // any chunk that failed to persist.
+            let mut cache_writes_failed = false;
             let mut first_chunk = true;
             let mut current_offset = fallback_start;
             let mut iter = download_iter;
@@ -1912,11 +1971,11 @@ async fn stream_media(
                         }
 
                         // 1) Write data to cache file
-                        if let Some(ref mut cache_file) = cache_file_mut {
+                        let chunk_persisted = if let Some(ref mut cache_file) = cache_file_mut {
                             // STORM FIX (2026-09-09): the write used to be
                             // fire-and-forget; progress was published for bytes
                             // that may never have hit disk (advertised-but-
-                            // unwritten ranges → subscriber read_exact failures).
+                            // unwritten ranges → reader read_exact failures).
                             // On write failure: do NOT publish progress for this
                             // chunk — log and break so the subscriber salvages
                             // rather than chasing phantom bytes.
@@ -1930,10 +1989,18 @@ async fn stream_media(
                                     message_id, current_offset, bytes_in_chunk, e);
                                 break;
                             }
-                        }
+                            true
+                        } else {
+                            // No cache file (open failed earlier): bytes are
+                            // yielded to the client but NEVER hit disk — do
+                            // not advertise them in meta/progress (review P2-2).
+                            false
+                        };
+                        if !chunk_persisted { cache_writes_failed = true; }
 
                         // 2) Update meta with per-message lock (batched for efficiency)
                         if let Some(ref cache_mgr) = cache_mgr_for_stream {
+                            if !cache_writes_failed {
                             pending_ranges.push((current_offset, chunk_range_end));
                             // Flush meta every 1MB (2 chunks) instead of 4MB (8 chunks).
                             // The green prebuffer bar polls cmd_get_cache_status every 500ms.
@@ -1968,8 +2035,9 @@ async fn stream_media(
                                 }
                             }
                             // Broadcast progress to coordinator subscribers
-                            if _registered {
+                            if _registered && !cache_writes_failed {
                                 cache_mgr.update_download_progress(message_id, fallback_start, chunk_range_end).await;
+                            }
                             }
                         }
 
@@ -5099,8 +5167,17 @@ async fn fmp4_segment(
                             // Record Telegram network bytes for the speed meter
                             cache_mgr.add_downloaded_bytes(message_id, bytes_in_chunk);
 
-                            let _ = cache_file.seek(SeekFrom::Start(offset));
-                            let _ = cache_file.write_all(&final_data);
+                            // STORM FIX (review P2-2): unchecked writes fed
+                            // meta_confirms_offset phantom data. On failure,
+                            // skip the meta publish for this chunk.
+                            let chunk_ok = (|| -> std::io::Result<()> {
+                                cache_file.seek(SeekFrom::Start(offset))?;
+                                cache_file.write_all(&final_data)?;
+                                Ok(())
+                            })().is_ok();
+                            if !chunk_ok {
+                                log::error!("[FMP4-SEG] Cache write failed for msg {} at offset {} — not publishing meta", message_id, offset);
+                            }
 
                             let _lock = cache_mgr.lock_meta(message_id).await;
                             let mut m = cache_mgr.load_meta(message_id).unwrap_or(CacheMeta {
@@ -5111,9 +5188,11 @@ async fn fmp4_segment(
                                 cached_ranges: Vec::new(),
                                 mime_type: "video/mp2t".to_string(),
                             });
-                            m.cached_ranges.push((offset, chunk_range_end));
-                            merge_ranges(&mut m.cached_ranges);
-                            let _ = cache_mgr.save_meta(&m);
+                            if chunk_ok {
+                                m.cached_ranges.push((offset, chunk_range_end));
+                                merge_ranges(&mut m.cached_ranges);
+                                let _ = cache_mgr.save_meta(&m);
+                            }
                             drop(_lock);
 
                             offset += bytes_in_chunk;

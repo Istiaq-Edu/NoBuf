@@ -158,15 +158,21 @@ fn is_playback_source(source: &Option<String>) -> bool {
 }
 
 /// Resolve whether the non-playback exemption applies to a cancel decision.
+///
+/// The exemption must NOT depend on `playhead`: the playhead map is
+/// write-only (never cleared) for the app's lifetime, so any message played
+/// earlier in the session — even one seek — would keep a stale playhead and
+/// silently re-arm the old cancel-storm behavior for header+tail thumbnail
+/// reads. Supersession among non-playback sources is never wanted (that IS
+/// their normal access pattern), playhead or not; and playback supersession
+/// is already isolated from non-playback reads by the caller's
+/// `source_ids_match` check. So: both non-playback → NeverCancel,
+/// unconditionally. Zombie supersession stays exclusively a playback concern.
 fn resolve_zombie_sources(
     new_source: &Option<String>,
     old_source: &Option<String>,
-    playhead: Option<u64>,
 ) -> ZombieDecision {
-    if playhead.is_none()
-        && !is_playback_source(new_source)
-        && !is_playback_source(old_source)
-    {
+    if !is_playback_source(new_source) && !is_playback_source(old_source) {
         ZombieDecision::NeverCancel
     } else {
         ZombieDecision::Evaluate
@@ -209,7 +215,7 @@ fn should_cancel_zombie(
     if gap <= cancel_distance {
         return false;
     }
-    match resolve_zombie_sources(new_source, old_source, playhead) {
+    match resolve_zombie_sources(new_source, old_source) {
         ZombieDecision::NeverCancel => false,
         ZombieDecision::Evaluate => match playhead {
             Some(ph) => {
@@ -1982,14 +1988,25 @@ mod tests {
 
     #[test]
     fn test_zombie_playhead_still_governs_non_playback() {
-        // A playhead exists (user is playing the file) → the exemption does not
-        // apply; the normal playhead/distance rules govern as before.
+        // P1 fix (review, 2026-09-09): the playhead map is write-only for the
+        // app's lifetime — any message played earlier in the session keeps a
+        // stale playhead. The exemption must NOT depend on it: header+tail
+        // non-playback reads never supersede each other, playhead or not.
+        // (Playback supersession is untouched — it lives in the Evaluate arm
+        // and is isolated from non-playback reads by source_ids_match.)
         let thumb = src("thumbnail");
         let ph = Some(1390 * MB);
-        // Old (1392MB) is closer to the playhead than new (54MB) → keep old.
+        // Old (1392MB) is closer to the playhead than new (54MB) → still
+        // NeverCancel: both sources are non-playback.
         assert!(!should_cancel_zombie(
             1338 * MB, CANCEL_DIST,
             54 * MB, 62 * MB, 1392 * MB, 1400 * MB, ph, &thumb, &thumb,
+        ));
+        // Even when the new read is closer to the (stale) playhead — the old
+        // rule would have cancelled — non-playback reads never supersede:
+        assert!(!should_cancel_zombie(
+            1338 * MB, CANCEL_DIST,
+            1392 * MB, 1400 * MB, 54 * MB, 62 * MB, ph, &thumb, &thumb,
         ));
     }
 
@@ -2005,18 +2022,20 @@ mod tests {
         assert!(is_playback_source(&None::<String>));
         // resolve: one playback side → Evaluate.
         assert_eq!(
-            resolve_zombie_sources(&thumb, &playback, None),
+            resolve_zombie_sources(&thumb, &playback),
             ZombieDecision::Evaluate
         );
         // both non-playback, no playhead → NeverCancel.
         assert_eq!(
-            resolve_zombie_sources(&thumb, &thumb, None),
+            resolve_zombie_sources(&thumb, &thumb),
             ZombieDecision::NeverCancel
         );
-        // both non-playback BUT playhead present → Evaluate (playback user wins).
+        // both non-playback, STALE playhead present → still NeverCancel
+        // (P1 fix: the playhead map is write-only; a playhead surviving from
+        // an earlier playback must not re-arm supersession for metadata reads).
         assert_eq!(
-            resolve_zombie_sources(&thumb, &thumb, Some(1000)),
-            ZombieDecision::Evaluate
+            resolve_zombie_sources(&thumb, &thumb),
+            ZombieDecision::NeverCancel
         );
     }
 
