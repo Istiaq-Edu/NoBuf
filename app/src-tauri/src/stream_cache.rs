@@ -140,6 +140,39 @@ fn dist_to_playhead(start: u64, end: u64, playhead: u64) -> u64 {
     }
 }
 
+/// Outcome of evaluating source-id context for zombie cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZombieDecision {
+    /// Both sources are non-playback and no playhead exists — never cancel
+    /// (their far-apart header+tail reads are normal access, not zombies).
+    NeverCancel,
+    /// Evaluate the playhead/distance rules as before.
+    Evaluate,
+}
+
+/// Classify a source_id for zombie-cancellation purposes. Only playback
+/// sources participate in supersession; metadata sources (thumbnail, duration,
+/// subtitle) never supersede each other.
+fn is_playback_source(source: &Option<String>) -> bool {
+    matches!(source.as_deref(), None | Some("playback"))
+}
+
+/// Resolve whether the non-playback exemption applies to a cancel decision.
+fn resolve_zombie_sources(
+    new_source: &Option<String>,
+    old_source: &Option<String>,
+    playhead: Option<u64>,
+) -> ZombieDecision {
+    if playhead.is_none()
+        && !is_playback_source(new_source)
+        && !is_playback_source(old_source)
+    {
+        ZombieDecision::NeverCancel
+    } else {
+        ZombieDecision::Evaluate
+    }
+}
+
 /// Decide whether a NEW download request should cancel an EXISTING same-message,
 /// same-source_id download as a zombie. Pure so it can be unit-tested.
 ///
@@ -154,6 +187,14 @@ fn dist_to_playhead(start: u64, end: u64, playhead: u64) -> u64 {
 ///   forward-walk left far behind by a seek is the true zombie.
 /// - Far apart + playhead unknown: fall back to the original distance-only
 ///   behaviour (cancel), so nothing regresses when no position was reported.
+/// - NON-PLAYBACK sources (storm fix, 2026-09-09): thumbnail/duration/subtitle
+///   reads legitimately issue header+tail reads >8MB apart — that is their
+///   NORMAL access pattern, not a zombie. Cancelling one half to satisfy the
+///   other causes the download storm (each cancel orphans subscribers →
+///   short 206 → client retry → fresh Telegram download → cancels the sibling
+///   → livelock). When BOTH the new and existing source are non-playback and
+///   no playhead exists, never cancel. Zombie supersession stays exclusively
+///   a playback concern.
 fn should_cancel_zombie(
     gap: u64,
     cancel_distance: u64,
@@ -162,17 +203,22 @@ fn should_cancel_zombie(
     old_start: u64,
     old_end: u64,
     playhead: Option<u64>,
+    new_source: &Option<String>,
+    old_source: &Option<String>,
 ) -> bool {
     if gap <= cancel_distance {
         return false;
     }
-    match playhead {
-        Some(ph) => {
-            let new_d = dist_to_playhead(new_start, new_end, ph);
-            let old_d = dist_to_playhead(old_start, old_end, ph);
-            new_d <= old_d
-        }
-        None => true,
+    match resolve_zombie_sources(new_source, old_source, playhead) {
+        ZombieDecision::NeverCancel => false,
+        ZombieDecision::Evaluate => match playhead {
+            Some(ph) => {
+                let new_d = dist_to_playhead(new_start, new_end, ph);
+                let old_d = dist_to_playhead(old_start, old_end, ph);
+                new_d <= old_d
+            }
+            None => true,
+        },
     }
 }
 
@@ -871,7 +917,7 @@ impl StreamCacheManager {
                             } else {
                                 0 // overlap or adjacent — don't cancel
                             };
-                            if should_cancel_zombie(gap, CANCEL_DISTANCE_BYTES, start_byte, end_byte, dl.start_byte, dl.end_byte, playhead) {
+                            if should_cancel_zombie(gap, CANCEL_DISTANCE_BYTES, start_byte, end_byte, dl.start_byte, dl.end_byte, playhead, &source_id, &dl.source_id) {
                                 log::debug!("[COORDINATOR] Cancelling zombie download for msg {} range {}-{} (new request at {} from {:?}, gap={}MB, playhead={:?})",
                                     message_id, dl.start_byte, dl.end_byte, start_byte, source_id, gap / (1024*1024), playhead);
                                 dl.cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1853,17 +1899,22 @@ mod tests {
     const MB: u64 = 1024 * 1024;
     const CANCEL_DIST: u64 = 8 * MB;
 
+    /// Helper: playback sources (None = legacy/unclassified → treated as playback
+    /// to preserve backward compatibility).
+    const PLAYBACK: Option<String> = None;
+    fn src(s: &str) -> Option<String> { Some(s.to_string()) }
+
     #[test]
     fn test_zombie_near_never_cancels() {
         // Gap within 8MB → never cancel, regardless of playhead.
-        assert!(!should_cancel_zombie(4 * MB, CANCEL_DIST, 100, 200, 300, 400, None));
-        assert!(!should_cancel_zombie(0, CANCEL_DIST, 100, 200, 150, 250, Some(1000)));
+        assert!(!should_cancel_zombie(4 * MB, CANCEL_DIST, 100, 200, 300, 400, None, &PLAYBACK, &PLAYBACK));
+        assert!(!should_cancel_zombie(0, CANCEL_DIST, 100, 200, 150, 250, Some(1000), &PLAYBACK, &PLAYBACK));
     }
 
     #[test]
     fn test_zombie_far_no_playhead_falls_back_to_cancel() {
-        // Far apart + no playhead → original distance-only behaviour (cancel).
-        assert!(should_cancel_zombie(500 * MB, CANCEL_DIST, 1000 * MB, 1008 * MB, 50 * MB, 58 * MB, None));
+        // Far apart + no playhead + playback sources → original distance-only behaviour (cancel).
+        assert!(should_cancel_zombie(500 * MB, CANCEL_DIST, 1000 * MB, 1008 * MB, 50 * MB, 58 * MB, None, &PLAYBACK, &PLAYBACK));
     }
 
     /// THE trace-23 case. Seek target near playhead must NOT be cancelled by a
@@ -1877,14 +1928,14 @@ mod tests {
             1338 * MB, CANCEL_DIST,
             1392 * MB, 1400 * MB,   // new: seek target
             54 * MB, 62 * MB,       // old: stale walk
-            ph,
+            ph, &PLAYBACK, &PLAYBACK,
         ));
         // NEW = walk re-issue (54MB), EXISTING = seek read (1392MB): new is FARTHER → keep seek.
         assert!(!should_cancel_zombie(
             1338 * MB, CANCEL_DIST,
             54 * MB, 62 * MB,       // new: walk re-issue
             1392 * MB, 1400 * MB,   // old: live seek target
-            ph,
+            ph, &PLAYBACK, &PLAYBACK,
         ));
     }
 
@@ -1896,8 +1947,77 @@ mod tests {
             100 * MB, CANCEL_DIST,
             600 * MB, 608 * MB,     // new: 100MB above playhead
             392 * MB, 400 * MB,     // old: 100MB below playhead
-            ph,
+            ph, &PLAYBACK, &PLAYBACK,
         ));
+    }
+
+    // ── Non-playback exemption (storm fix, 2026-09-09) ────────────────────────
+
+    #[test]
+    fn test_zombie_non_playback_header_tail_never_cancel() {
+        // THE storm case: thumbnail/duration reads issue header (0-5MB) and tail
+        // (1.7GB) reads of the same source_id, far apart, no playhead. The old
+        // rule cancelled the sibling on every registration → livelock.
+        let thumb = src("thumbnail");
+        assert!(!should_cancel_zombie(
+            1700 * MB, CANCEL_DIST,
+            1700 * MB, 1708 * MB,   // new: tail read
+            0, 5 * MB,              // old: header read
+            None, &thumb, &thumb,
+        ));
+        // Reverse order — header registration must not cancel the tail read either.
+        assert!(!should_cancel_zombie(
+            1700 * MB, CANCEL_DIST,
+            0, 5 * MB,              // new: header read
+            1700 * MB, 1708 * MB,   // old: tail read
+            None, &thumb, &thumb,
+        ));
+        // Duration source gets the same exemption.
+        let dur = src("duration");
+        assert!(!should_cancel_zombie(
+            1700 * MB, CANCEL_DIST,
+            0, 2 * MB, 1700 * MB, 1708 * MB, None, &dur, &dur,
+        ));
+    }
+
+    #[test]
+    fn test_zombie_playhead_still_governs_non_playback() {
+        // A playhead exists (user is playing the file) → the exemption does not
+        // apply; the normal playhead/distance rules govern as before.
+        let thumb = src("thumbnail");
+        let ph = Some(1390 * MB);
+        // Old (1392MB) is closer to the playhead than new (54MB) → keep old.
+        assert!(!should_cancel_zombie(
+            1338 * MB, CANCEL_DIST,
+            54 * MB, 62 * MB, 1392 * MB, 1400 * MB, ph, &thumb, &thumb,
+        ));
+    }
+
+    #[test]
+    fn test_zombie_mixed_playback_non_playback_no_exempt() {
+        // Cross-source pairs are never compared by should_cancel_zombie at all
+        // (source_ids_match gate upstream), but if they were, the exemption
+        // must not fire when one side is playback.
+        let thumb = src("thumbnail");
+        let playback = src("playback");
+        assert!(!is_playback_source(&thumb));
+        assert!(is_playback_source(&playback));
+        assert!(is_playback_source(&None::<String>));
+        // resolve: one playback side → Evaluate.
+        assert_eq!(
+            resolve_zombie_sources(&thumb, &playback, None),
+            ZombieDecision::Evaluate
+        );
+        // both non-playback, no playhead → NeverCancel.
+        assert_eq!(
+            resolve_zombie_sources(&thumb, &thumb, None),
+            ZombieDecision::NeverCancel
+        );
+        // both non-playback BUT playhead present → Evaluate (playback user wins).
+        assert_eq!(
+            resolve_zombie_sources(&thumb, &thumb, Some(1000)),
+            ZombieDecision::Evaluate
+        );
     }
 
     #[test]

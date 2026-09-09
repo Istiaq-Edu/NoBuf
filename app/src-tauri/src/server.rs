@@ -694,6 +694,51 @@ pub(crate) fn should_skip_cache_poll(cached_prefix: bool, cache_missing_or_cold:
     !cached_prefix && cache_missing_or_cold
 }
 
+/// STORM FIX (2026-09-09) — subscriber read-failure retry bound. A failed
+/// `read_exact` in the coordinator subscriber loop waits for writer progress
+/// and retries up to this many times before falling through to the meta-salvage
+/// exit. Bounded so a genuinely broken cache file still terminates the stream.
+const SUBSCRIBER_MAX_READ_RETRIES: u32 = 4;
+
+/// Pure decision for the subscriber loop's read-failure branch: should we
+/// wait for the writer and retry, or fall through to salvage? Extracted so
+/// the bound is unit-testable (the loop body is async I/O).
+fn read_fail_should_retry(retries_so_far: u32) -> bool {
+    retries_so_far < SUBSCRIBER_MAX_READ_RETRIES
+}
+
+/// STORM FIX (2026-09-09) — pure status mapping for /duration. 200 when a
+/// usable duration was probed; 502 when the probe itself failed (transport —
+/// retryable, must NOT dead-mark the frontend); 404 only when the probe ran
+/// clean and found no duration (permanent "no duration"). Extracted for
+/// unit-testing the msg-18 dead-mark regression.
+fn duration_status(probed: f64, probe_failed: bool) -> u16 {
+    if probed > 1.0 {
+        200
+    } else if probe_failed {
+        502
+    } else {
+        404
+    }
+}
+
+/// STORM FIX (2026-09-09) — meta check for the subscriber's unproven guard.
+/// `register_download` seeds the progress watch to `start_byte` before any
+/// bytes exist; a download that has real data either has progress > its
+/// start_byte OR a meta.cached_ranges entry covering `offset`. Pure wrapper
+/// over the meta load so the guard stays one line at the call site.
+async fn meta_confirms_offset(
+    cache_mgr: &crate::stream_cache::StreamCacheManager,
+    message_id: i32,
+    offset: u64,
+) -> bool {
+    let _lock = cache_mgr.lock_meta(message_id).await;
+    match cache_mgr.load_meta(message_id) {
+        Some(meta) => meta.cached_ranges.iter().any(|&(s, e)| s <= offset && offset <= e),
+        None => false,
+    }
+}
+
 const REMUX_SEEK_MIN_RANGE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) fn is_authoritative_remux_seek_range(estimated_byte: u64, range_start: u64, range_len: u64, file_size: u64) -> bool {
@@ -1250,6 +1295,9 @@ async fn stream_media(
             let current_progress = *dl.progress_rx.borrow();
             let distance = start_byte.saturating_sub(current_progress.max(dl.start_byte));
             const MAX_SUBSCRIBE_DISTANCE: u64 = 10 * 1024 * 1024; // 10MB — subscribe if download will reach our offset within ~5 seconds at 2MB/s
+            // UNPROVEN GUARD (storm fix): the download's start byte, captured
+            // before the stream block moves `dl.progress_rx` into it.
+            let dl_start = dl.start_byte;
 
             if distance <= MAX_SUBSCRIBE_DISTANCE {
                 log::info!("[PREBUFFER] COORDINATOR: msg {} range {}-{} subscribing to active download {}-{} (progress={}, distance={})",
@@ -1280,6 +1328,11 @@ async fn stream_media(
                 let mut progress_rx = dl.progress_rx;
                 let mut read_offset = subscriber_start;
                 let mut bytes_remaining = subscriber_content_length;
+                // UNPROVEN GUARD (storm fix): the download's start_byte captured
+                // before the stream begins; progress == start means "registered
+                // but no chunk written yet" — see the guard at the loop head.
+                let dl_start_byte_for_guard = dl_start;
+                let mut read_fail_retries: u32 = 0;
 
                 // Open cache data file for reading (share modes allow concurrent read+write)
                 let mut read_file = match std::fs::File::open(&data_path) {
@@ -1294,7 +1347,19 @@ async fn stream_media(
                     // Check current progress — how much data has the active download cached?
                     let current_progress = *progress_rx.borrow();
 
-                    if current_progress >= read_offset {
+                    // UNPROVEN GUARD (storm fix, 2026-09-09): register_download
+                    // seeds the watch to start_byte ("byte N is on disk") BEFORE
+                    // any bytes are written. A download that has written real
+                    // chunks always has progress > its start_byte (update_download_progress
+                    // reports chunk_range_end > fallback_start ≥ start_byte) or a
+                    // meta.cached_ranges entry covering our offset. If neither
+                    // holds, the cache file is likely empty at our offset and
+                    // read_exact below would fail with "failed to fill whole
+                    // buffer" on a zero-byte file (the msg-18 zero-byte 206 bug).
+                    // Treat progress == start as "no data yet" — wait instead of read.
+                    let download_has_real_data = current_progress > dl_start_byte_for_guard
+                        || meta_confirms_offset(&cache_mgr_clone, subscriber_msg, read_offset).await;
+                    if current_progress >= read_offset && download_has_real_data {
                         // Data is available at our read_offset — read from cache
                     } else {
                         // Wait for the active download to advance past our read_offset
@@ -1389,6 +1454,7 @@ async fn stream_media(
                     let mut buf = vec![0u8; chunk_size];
                     match read_file.read_exact(&mut buf) {
                         Ok(()) => {
+                            read_fail_retries = 0;
                             // Rewrite init_prefix if this chunk covers the first bytes of a TS file
                             let data_path = cache_mgr_clone.data_path(subscriber_msg);
                             rewrite_ts_stream_in_buf(&mut buf, read_offset, &cache_mgr_clone, subscriber_msg, Some(&data_path));
@@ -1397,9 +1463,33 @@ async fn stream_media(
                             yield Ok::<_, actix_web::Error>(web::Bytes::from(buf));
                         }
                         Err(e) => {
-                            log::error!("[PREBUFFER] COORDINATOR: Cache read failed for msg {} at offset {}: {}",
-                                subscriber_msg, read_offset, e);
-                            break;
+                            // STORM FIX (2026-09-09): a failed read_exact used to
+                            // break immediately with NOTHING delivered — even when
+                            // contiguous meta bytes existed — and the client retried
+                            // the whole range from scratch, tripping the <5MB
+                            // bootstrap and re-downloading from Telegram (the
+                            // livelock's short-206 driver). Instead: wait bounded
+                            // for progress to advance (the writer may be mid-write
+                            // at our offset) and retry; only after SUBSCRIBER_MAX_READ_RETRIES
+                            // failures fall through to the exit path, which salvages
+                            // whatever contiguous meta bytes exist before closing.
+                            if read_fail_should_retry(read_fail_retries) {
+                                read_fail_retries += 1;
+                                log::warn!(
+                                    "[PREBUFFER] COORDINATOR: Cache read failed for msg {} at offset {} (attempt {}/{}): {} — waiting for writer",
+                                    subscriber_msg, read_offset, read_fail_retries, SUBSCRIBER_MAX_READ_RETRIES, e
+                                );
+                                match progress_rx.changed().await {
+                                    Ok(()) => { continue; }
+                                    Err(_) => { break; }
+                                }
+                            } else {
+                                log::error!(
+                                    "[PREBUFFER] COORDINATOR: Cache read failed for msg {} at offset {} after {} retries: {}",
+                                    subscriber_msg, read_offset, SUBSCRIBER_MAX_READ_RETRIES, e
+                                );
+                                break;
+                            }
                         }
                     }
 
@@ -1823,8 +1913,23 @@ async fn stream_media(
 
                         // 1) Write data to cache file
                         if let Some(ref mut cache_file) = cache_file_mut {
-                            let _ = cache_file.seek(SeekFrom::Start(current_offset));
-                            let _ = cache_file.write_all(&final_data);
+                            // STORM FIX (2026-09-09): the write used to be
+                            // fire-and-forget; progress was published for bytes
+                            // that may never have hit disk (advertised-but-
+                            // unwritten ranges → subscriber read_exact failures).
+                            // On write failure: do NOT publish progress for this
+                            // chunk — log and break so the subscriber salvages
+                            // rather than chasing phantom bytes.
+                            if let Err(e) = cache_file.seek(SeekFrom::Start(current_offset)) {
+                                log::error!("[STREAM-FALLBACK] Seek failed for msg {} at offset {}: {} — stopping write path",
+                                    message_id, current_offset, e);
+                                break;
+                            }
+                            if let Err(e) = cache_file.write_all(&final_data) {
+                                log::error!("[STREAM-FALLBACK] Write failed for msg {} at offset {} ({} bytes): {} — stopping write path",
+                                    message_id, current_offset, bytes_in_chunk, e);
+                                break;
+                            }
                         }
 
                         // 2) Update meta with per-message lock (batched for efficiency)
@@ -3008,6 +3113,11 @@ struct StreamProbeResult {
     /// Used by the audio-track menu (/audio_tracks) and to validate a client
     /// `audio_idx` override. The legacy single-pick fields above are unchanged.
     audio_streams: Vec<AudioStreamInfo>,
+    /// STORM FIX (2026-09-09): true when ffprobe FAILED to produce output
+    /// (non-zero exit, I/O error on truncated input, or spawn failure) as
+    /// opposed to running clean and finding no video/duration. /duration
+    /// maps this to 502 (retryable) instead of 404 (permanent dead-mark).
+    probe_failed: bool,
 }
 
 /// One real audio stream from an ffprobe pass (for track selection).
@@ -3043,6 +3153,7 @@ impl Default for StreamProbeResult {
             audio_channel_layout: String::new(),
             probed_duration: 0.0,
             audio_streams: Vec::new(),
+            probe_failed: false,
         }
     }
 }
@@ -3482,14 +3593,18 @@ async fn run_stream_probe(
                 "[REMUX-PROBE] msg {}: ffprobe failed (probesize={}): {}",
                 message_id, probesize, stderr.trim()
             );
-            StreamProbeResult::default()
+            let mut r = StreamProbeResult::default();
+            r.probe_failed = true;
+            r
         }
         Err(e) => {
             log::warn!(
                 "[REMUX-PROBE] msg {}: ffprobe spawn failed (probesize={}): {}",
                 message_id, probesize, e
             );
-            StreamProbeResult::default()
+            let mut r = StreamProbeResult::default();
+            r.probe_failed = true;
+            r
         }
     }
 }
@@ -7705,13 +7820,14 @@ async fn video_duration_probe(
         Ok(p) => p,
         Err(e) => return HttpResponse::InternalServerError().body(format!("ffprobe unavailable: {}", e)),
     };
-    let probed = run_stream_probe(
+    let probe_result = run_stream_probe(
         &ffprobe,
         &input_source,
         "2M",       // header + moov/cues only
         "1000000",  // 1s analyze budget
         message_id,
-    ).await.probed_duration;
+    ).await;
+    let probed = probe_result.probed_duration;
     if probed > 1.0 {
         crate::commands::video_thumb::store_duration_global(folder_id_num, message_id, probed);
         log::info!("[DURATION] msg {}: probed {:.1}s", message_id, probed);
@@ -7720,9 +7836,16 @@ async fn video_duration_probe(
             .insert_header(("X-Video-Duration", format!("{:.3}", probed)))
             .body(format!("{:.3}", probed))
     } else {
-        // Non-video container or probe failure: 404 lets the frontend
-        // distinguish "no duration" from transport errors (retry later).
-        HttpResponse::NotFound().body("No duration")
+        // STORM FIX (2026-09-09): ffprobe itself failed (I/O error on a
+        // truncated read, spawn failure) — a TRANSPORT problem, not "this
+        // container has no duration". 404 would permanently dead-mark the
+        // frontend probe for the session (msg-18 bug). 502 tells the client
+        // to retry (RFC 9110: upstream failure ≠ not-found). 404 is reserved
+        // for "probe ran clean, no duration exists".
+        match duration_status(probed, probe_result.probe_failed) {
+            502 => HttpResponse::BadGateway().body("Probe transport failure"),
+            _ => HttpResponse::NotFound().body("No duration"),
+        }
     }
 }
 
@@ -8121,6 +8244,9 @@ pub async fn start_server(
 
 #[cfg(test)]
 mod tests {
+    use crate::server::read_fail_should_retry;
+    use crate::server::duration_status;
+    use crate::server::SUBSCRIBER_MAX_READ_RETRIES;
     use actix_cors::Cors;
     use actix_web::{test as actix_test, web, App, HttpResponse, http::Method, http::header as actix_header};
 
@@ -10012,6 +10138,32 @@ mod tests {
         assert!(pre.is_empty(), "non-HEVC input must not use the hevc_qsv decoder");
         assert!(out.iter().any(|a| a == "h264_qsv"));
     }
+
+    // ── STORM FIX pure helpers (2026-09-09) ──────────────────────────────────
+
+    #[test]
+    fn test_read_fail_retry_bound() {
+        // Retries allowed strictly below the bound; the bound itself stops retrying.
+        assert!(read_fail_should_retry(0));
+        assert!(read_fail_should_retry(3));
+        assert!(!read_fail_should_retry(SUBSCRIBER_MAX_READ_RETRIES));
+        assert!(!read_fail_should_retry(99));
+    }
+
+    #[test]
+    fn test_duration_status_mapping() {
+        // 200: usable duration probed
+        assert_eq!(duration_status(3548.0, false), 200);
+        assert_eq!(duration_status(1.5, false), 200);
+        // 502: probe FAILED (transport) — must NOT dead-mark the frontend
+        // (the msg-18 regression: a truncated read used to 404).
+        assert_eq!(duration_status(0.0, true), 502);
+        assert_eq!(duration_status(3548.0, true), 200); // duration won even if flagged
+        // 404: probe ran clean, no duration — permanent "no duration"
+        assert_eq!(duration_status(0.0, false), 404);
+        assert_eq!(duration_status(0.5, false), 404);
+    }
+
 }
 
 // Continuation tests removed — ContinuationGuard and continuation_should_run
