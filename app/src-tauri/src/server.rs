@@ -6323,22 +6323,10 @@ fn thumb_hdr_map() -> &'static StdMutex<HashMap<i32, bool>> {
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-/// Container-probed durations keyed by message_id — discovered by /thumb's
-/// ffprobe pass for files whose Telegram document lacks
-/// DocumentAttributeVideo (NoBuf's own uploader sends none, so the LISTING
-/// reports duration: null for every self-uploaded video). The frontend
-/// reads X-Video-Duration off the thumbnail response and fills the card's
-/// duration badge (and enables scrub, which gates on duration ≥ 10s).
-/// Probed once per message, then cached — a 48-bucket scrub sweep pays
-/// the probe exactly once.
-fn thumb_duration_map() -> &'static StdMutex<HashMap<i32, f64>> {
-    static MAP: std::sync::OnceLock<StdMutex<HashMap<i32, f64>>> = std::sync::OnceLock::new();
-    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-// NOTE: thumb_duration_map above is DEPRECATED — superseded by the
-// persisted store in commands::video_thumb (durations.json, composite
-// {folder_key}:{message_id} keys). It remains for the /thumb header path
-// until that call site migrates below.
+/// Container-probed durations live in the PERSISTED store
+/// (commands::video_thumb: durations.json, composite
+/// {folder_key}:{message_id} keys) — this in-memory map was retired when
+/// persistence landed; /thumb and /duration both read/write the store.
 
 /// Per-message hover-thumbnail serialization + in-flight time markers.
 /// One ffmpeg per message at a time; a second hover while one is running
