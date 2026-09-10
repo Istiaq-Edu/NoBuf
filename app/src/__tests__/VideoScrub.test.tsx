@@ -534,24 +534,30 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
-    it('scrub.progress: fraction of available frames from ANY source — always reported, not a loading cue', async () => {
-        // User request (2026-09-10): the card shows a DETERMINATE progress
-        // bar (available frames / total) at all times — network or cached.
-        // 120s video → 16 buckets. Seed 8 buckets → progress 0.5 exactly.
+    it('scrub.progress: loop-position while hovering, cache-completeness while idle', async () => {
+        // User decision (2026-09-10, live-QA): the bar is a LOOP-POSITION
+        // indicator — it progresses with the frames during a hover pass and
+        // wraps when the loop restarts. Idle cards rest on cache-completeness.
+        // 120s video → 16 buckets.
         const h = renderScrub(makeFile({ id: 80, duration: 120 }), 100, true, true);
-        expect(h.last().scrub.progress).toBe(0); // nothing stored yet
-        // Seed WITHOUT hovering (no display change, no hydration): the
-        // progress trigger must fire from the store mutation alone — this
-        // is the Bug-1 regression (bar sat stale at 0 because recompute
-        // only rode display swaps).
+        // Idle + empty store → 0.
+        expect(h.last().scrub.progress).toBe(0);
+        // Seed 8/16 WITHOUT hovering: idle bar shows cache-completeness
+        // (store-mutation triggers — the Bug-1 regression guard).
         for (let i = 0; i < 8; i++) {
             act(() => { __seedScrubBucketForTests(100, 80, i, 'data:image/jpeg;base64,X'); });
         }
-        await vi.waitFor(() => expect(h.last().scrub.progress).toBe(0.5)); // 8 of 16
+        await vi.waitFor(() => expect(h.last().scrub.progress).toBe(0.5)); // idle: 8/16
+        // Hover: bar switches to loop position. Bucket 0 → 1/16.
         act(() => { h.last().handlers.onHoverStart(); });
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
-        expect(h.last().scrub.progress).toBe(0.5); // unchanged by display
-        // A corrupt-bucket evict must also recompute (10/16 after +2 -1... seed 9,10 then evict 0 → 10/16... keep simple: evict nothing here; assert eviction path separately below)
+        expect(h.last().scrub.progress).toBe(1 / 16); // loop position, not 0.5
+        // One tick: bucket 1 → 2/16 (wait for the tick to commit).
+        await vi.advanceTimersByTimeAsync(601);
+        await vi.waitFor(() => expect(h.last().scrub.progress).toBe(2 / 16));
+        // Leave: bar rests back on cache-completeness (8/16).
+        act(() => { h.last().handlers.onScrubEnd(); });
+        expect(h.last().scrub.progress).toBe(0.5);
         h.unmount();
     });
 

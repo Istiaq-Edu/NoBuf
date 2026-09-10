@@ -1507,7 +1507,15 @@ export function useVideoScrub(
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [hoverBucket, canScrub]);
 
-    return { scrub: { ...display, progress }, handlers: { onHoverStart, onScrubEnd } };
+    // Progress bar semantics (user decision 2026-09-10): while HOVERING the
+    // bar tracks the LOOP POSITION — (current bucket + 1) / total — so it
+    // progresses with the frames and wraps when the loop restarts. When not
+    // hovering it rests on cache-completeness (available frames / total).
+    const nBuckets = scrubBucketCount(duration);
+    const loopProgress = hoverBucket !== null && nBuckets > 0
+        ? Math.min(1, (hoverBucket + 1) / nBuckets)
+        : progress;
+    return { scrub: { ...display, progress: loopProgress }, handlers: { onHoverStart, onScrubEnd } };
 }
 
 export interface VideoCardThumbState {

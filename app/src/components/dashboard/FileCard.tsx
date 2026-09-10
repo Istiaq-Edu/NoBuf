@@ -35,6 +35,9 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
     // that used them directly were removed per user request.
     const isFolder = file.type === 'folder';
     const [isDragOver, setIsDragOver] = useState(false);
+    // Progress-bar visibility (user 2026-09-10): the loop-position bar
+    // renders ONLY on the hovered card — no other card shows one.
+    const [isHoveredCard, setIsHoveredCard] = useState(false);
     const [thumbnail, setThumbnail] = useState<string | null>(null);
     const [thumbnailLoading, setThumbnailLoading] = useState(false);
     const cacheSession = useCacheSession();
@@ -142,15 +145,17 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                     e.dataTransfer.effectAllowed = 'move';
                 }}
                 onDragEnd={() => {
+                    setIsHoveredCard(false);
                     scrubHandlers.onScrubEnd();
                     if (onDragEnd) onDragEnd();
                 }}
                 onMouseEnter={() => {
                     if (!isVideo) return;
+                    setIsHoveredCard(true);
                     scrubHandlers.onHoverStart();
                 }}
-                onMouseLeave={scrubHandlers.onScrubEnd}
-                onPointerDown={scrubHandlers.onScrubEnd}
+                onMouseLeave={() => { setIsHoveredCard(false); scrubHandlers.onScrubEnd(); }}
+                onPointerDown={() => { setIsHoveredCard(false); scrubHandlers.onScrubEnd(); }}
                 className={`group cursor-pointer bg-nobuf-surface rounded-xl overflow-hidden border relative
                 ${isSelected ? 'border-nobuf-primary ring-1 ring-nobuf-primary' : 'border-nobuf-border'}
                 ${isDragOver ? 'ring-2 ring-nobuf-primary scale-105' : ''}
@@ -187,18 +192,19 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
-                        {/* Preview-progress bar (user request 2026-09-10):
-                            DETERMINATE and ALWAYS visible on video cards —
-                            fills as hover-preview frames become available
-                            from ANY source (network, disk cache, session),
-                            not a network-loading cue. Sits at the top edge,
-                            above the frame image. */}
+                        {/* Preview-progress bar (user 2026-09-10, revised):
+                            a LOOP-POSITION indicator that shows ONLY on the
+                            hovered card — fills as the preview advances
+                            through its frames, wraps when the loop restarts.
+                            All other cards show no bar. */}
+                        {isHoveredCard && (
                         <div className="absolute top-0 left-0 right-0 h-[3px] bg-white/10 z-[6] pointer-events-none" data-testid="scrub-progress-bar">
                             <div
                                 className="h-full bg-nobuf-primary transition-[width] duration-300"
                                 style={{ width: `${Math.round((scrub.progress ?? 0) * 100)}%` }}
                             />
                         </div>
+                        )}
                         {/* No gradient for video cards (spec §2.6.2) — the
                             bottom info bar carries its own gradient. */}
                     </div>
