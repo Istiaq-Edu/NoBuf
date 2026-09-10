@@ -1959,7 +1959,7 @@ async fn stream_media(
             }
             impl Drop for PendingRangesGuard {
                 fn drop(&mut self) {
-                    if self.pending.lock().map(|mut p| p.is_empty()).unwrap_or(true) {
+                    if self.pending.lock().map(|p| p.is_empty()).unwrap_or(true) {
                         return; // nothing to flush — normal exit path already did
                     }
                     let Some(ref cache_mgr) = self.cache_mgr else { return };
