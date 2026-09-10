@@ -109,42 +109,52 @@ afterEach(() => {
 // ─── Bucket math (pure) ───────────────────────────────────────────────────
 
 describe('scrubBucketSec / scrubBucketCount / index / time', () => {
-    it('bucketSec clamps to [0.75, 4]', () => {
-        expect(scrubBucketSec(10)).toBe(0.75);   // 10/40 = 0.25 → floor
-        expect(scrubBucketSec(30)).toBe(0.75);   // 0.75
-        expect(scrubBucketSec(160)).toBe(4);     // 4 exactly
-        expect(scrubBucketSec(7200)).toBe(4);    // 180 → cap
+    // LADDER (2026-09-10): 1 frame / 12.5s of video; 48-cap at exactly 10min;
+    // 16-frame floor. (Old ladder saturated 48 at 3.2min — 5min videos got
+    // max density and max first-pass wire for nothing.)
+    it('bucketSec is the 12.5s spacing target (>= mean frame spacing)', () => {
+        expect(scrubBucketSec(300)).toBe(12.5);   // 5min: natural spacing
+        expect(scrubBucketSec(600)).toBe(12.5);   // 10min: exactly at cap
+        expect(scrubBucketSec(3600)).toBe(75);    // 60min: mean spacing at 48 frames
+        expect(scrubBucketSec(0)).toBe(12.5);     // degenerate → target step
     });
 
-    it('bucket count is capped at 48 even for long movies (2h)', () => {
-        expect(scrubBucketCount(7200)).toBe(SCRUB_MAX_BUCKETS);
-        expect(scrubBucketCount(7200)).toBe(48);
+    it('ladder: 16 floor under 200s, linear to 48 at exactly 10min, capped after', () => {
+        expect(scrubBucketCount(30)).toBe(16);    // floor
+        expect(scrubBucketCount(60)).toBe(16);    // floor
+        expect(scrubBucketCount(200)).toBe(16);   // 200/12.5 = 16 exactly
+        expect(scrubBucketCount(300)).toBe(24);   // 5min → 24
+        expect(scrubBucketCount(450)).toBe(36);   // 7.5min → 36
+        expect(scrubBucketCount(600)).toBe(48);   // 10min → cap exactly
+        expect(scrubBucketCount(3600)).toBe(SCRUB_MAX_BUCKETS);
+        expect(scrubBucketCount(3600)).toBe(48);
+        expect(scrubBucketCount(7200)).toBe(48);  // long movies stay capped
     });
 
     it('duration < 10s or missing → 0 buckets (scrub disabled)', () => {
         expect(scrubBucketCount(undefined)).toBe(0);
         expect(scrubBucketCount(null)).toBe(0);
         expect(scrubBucketCount(9.9)).toBe(0);
-        expect(scrubBucketCount(SCRUB_MIN_DURATION_S)).toBeGreaterThan(0);
+        expect(scrubBucketCount(SCRUB_MIN_DURATION_S)).toBe(16); // floor applies
     });
 
-    it('quantization: mouse position → bucket index; ends map to first/last', () => {
-        // 120s video: bucketSec = 3, nBuckets = 40.
+    it('quantization: position → bucket index; ends map to first/last', () => {
+        // 120s video: 16 buckets (floor), bucket width 7.5s.
         expect(scrubBucketIndex(120, 0)).toBe(0);
-        expect(scrubBucketIndex(120, 120)).toBe(39);
-        expect(scrubBucketIndex(120, 3)).toBe(1);
+        expect(scrubBucketIndex(120, 120)).toBe(15);
+        expect(scrubBucketIndex(120, 7.5)).toBe(1);
         // Clamping: out-of-range t clamps into [0, duration].
         expect(scrubBucketIndex(120, -5)).toBe(0);
-        expect(scrubBucketIndex(120, 999)).toBe(39);
+        expect(scrubBucketIndex(120, 999)).toBe(15);
         // Disabled video → -1.
         expect(scrubBucketIndex(9, 4)).toBe(-1);
     });
 
     it('bucket time is the CENTER of the bucket (frame seek target)', () => {
-        // 120s, 40 buckets: bucket 0 center = 1.5s; bucket 39 = 118.5s.
-        expect(scrubBucketTime(120, 0)).toBeCloseTo(1.5, 5);
-        expect(scrubBucketTime(120, 39)).toBeCloseTo(118.5, 5);
-        expect(scrubBucketTime(120, -1)).toBeCloseTo(1.5, 5); // clamped
+        // 120s, 16 buckets: bucket 0 center = 3.75s; bucket 15 = 116.25s.
+        expect(scrubBucketTime(120, 0)).toBeCloseTo(3.75, 5);
+        expect(scrubBucketTime(120, 15)).toBeCloseTo(116.25, 5);
+        expect(scrubBucketTime(120, -1)).toBeCloseTo(3.75, 5); // clamped
     });
 });
 
@@ -399,10 +409,10 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
     });
 
     it('hover loop WRAPS: bucket indices pass the end and return to 0', async () => {
-        // 120s video → 40 buckets (0..39). Track the observed bucket
-        // sequence; a wrapping loop must show the max bucket then a LOW
-        // one after it (wrap). A stuck-at-end loop never shows a low
-        // bucket after the max.
+        // 120s video → 16 buckets (0..15, 2026-09-10 ladder: 16-frame floor).
+        // Track the observed bucket sequence; a wrapping loop must show the
+        // max bucket then a LOW one after it (wrap). A stuck-at-end loop
+        // never shows a low bucket after the max.
         vi.stubGlobal('fetch', stubFetchOk('frame'));
         const h = renderScrub(makeFile({ id: 70, duration: 120 }), 100, true, true);
         act(() => h.last().handlers.onHoverStart()); // bucket 0
@@ -419,7 +429,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         }
         const maxIdx = Math.max(...seen);
         const afterMax = seen.slice(seen.indexOf(maxIdx) + 1);
-        expect(maxIdx).toBe(39);
+        expect(maxIdx).toBe(15); // 16 buckets: 0..15
         expect(afterMax).toContain(0);
         h.unmount();
     });

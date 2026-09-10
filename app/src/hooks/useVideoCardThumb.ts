@@ -119,16 +119,25 @@ export function staticThumbTime(duration: number | undefined | null): number {
 
 // ─── Scrub bucket math (pure, spec §2.5; unit-tested) ────────────────────
 
-/** Bucket width: clamp(duration/40, 0.75s, 4s) — targets ~40 buckets. */
+// TUNING (2026-09-10, user decision): the old ladder targeted ~40 buckets
+// and saturated the 48 cap at just 3.2 minutes — 5-10min videos got max
+// density (and max first-pass wire) they didn't need. New target: one frame
+// per 12.5s of video, so the 48 cap lands exactly at a 10-minute video.
+// Shorter videos keep a lively floor of 16 frames.
+export const SCRUB_FRAME_STEP_S = 12.5;
+export const SCRUB_MIN_FRAMES = 16;
+
+/** Mean seconds of video per preview frame (spacing target). */
 export function scrubBucketSec(duration: number): number {
-    if (!Number.isFinite(duration) || duration <= 0) return 4;
-    return Math.min(Math.max(duration / 40, 0.75), 4);
+    if (!Number.isFinite(duration) || duration <= 0) return SCRUB_FRAME_STEP_S;
+    return Math.max(duration / SCRUB_MAX_BUCKETS, SCRUB_FRAME_STEP_S);
 }
 
-/** Bucket count: min(48, ceil(duration / bucketSec)); 0 = scrub disabled. */
+/** Bucket count: min(48, max(16, ceil(duration / 12.5s))); 0 = scrub disabled. */
 export function scrubBucketCount(duration: number | undefined | null): number {
     if (!duration || !Number.isFinite(duration) || duration < SCRUB_MIN_DURATION_S) return 0;
-    return Math.min(SCRUB_MAX_BUCKETS, Math.ceil(duration / scrubBucketSec(duration)));
+    const natural = Math.ceil(duration / SCRUB_FRAME_STEP_S);
+    return Math.min(SCRUB_MAX_BUCKETS, Math.max(SCRUB_MIN_FRAMES, natural));
 }
 
 /** Quantize a media time to its bucket index; -1 when scrub is disabled. */
