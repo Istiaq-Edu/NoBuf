@@ -152,8 +152,8 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                 onMouseLeave={scrubHandlers.onScrubEnd}
                 onPointerDown={scrubHandlers.onScrubEnd}
                 className={`group cursor-pointer bg-nobuf-surface rounded-xl overflow-hidden border relative
-                ${isSelected ? 'border-nobuf-primary bg-nobuf-primary/5 ring-1 ring-nobuf-primary' : 'border-nobuf-border'}
-                ${isDragOver ? 'ring-2 ring-nobuf-primary bg-nobuf-primary/20 scale-105' : ''}
+                ${isSelected ? 'border-nobuf-primary ring-1 ring-nobuf-primary' : 'border-nobuf-border'}
+                ${isDragOver ? 'ring-2 ring-nobuf-primary scale-105' : ''}
                 transition-[box-shadow,border-color] duration-200 hover:border-nobuf-primary/70 hover:shadow-[0_0_0_1px_rgba(29,252,159,0.35),0_0_18px_rgba(29,252,159,0.25),0_4px_24px_rgba(0,0,0,0.35)]`}
                 style={height ? { height: `${height}px` } : { aspectRatio: '4/3' }}
             >
@@ -182,15 +182,18 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             onLoad={() => setVideoThumbShown(true)}
                             onError={onVideoThumbError}
                         />
-                        {/* Network fetch in flight: thin glowing line across
-                            the TOP edge (indeterminate sweep) — the only
-                            loading cue while frames come from Telegram.
-                            Cached/disk buckets never light it. */}
-                        {scrub.netFetching && (
-                            <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden z-[6] pointer-events-none" data-testid="scrub-net-line">
-                                <div className="h-full w-1/3 animate-progress-indeterminate bg-nobuf-primary shadow-[0_0_8px_2px_rgba(29,252,159,0.8)]" />
-                            </div>
-                        )}
+                        {/* Preview-progress bar (user request 2026-09-10):
+                            DETERMINATE and ALWAYS visible on video cards —
+                            fills as hover-preview frames become available
+                            from ANY source (network, disk cache, session),
+                            not a network-loading cue. Sits at the top edge,
+                            above the frame image. */}
+                        <div className="absolute top-0 left-0 right-0 h-[3px] bg-white/10 z-[6] pointer-events-none" data-testid="scrub-progress-bar">
+                            <div
+                                className="h-full bg-nobuf-primary transition-[width] duration-300"
+                                style={{ width: `${Math.round((scrub.progress ?? 0) * 100)}%` }}
+                            />
+                        </div>
                         {/* No gradient for video cards (spec §2.6.2) — the
                             bottom info bar carries its own gradient. */}
                     </div>

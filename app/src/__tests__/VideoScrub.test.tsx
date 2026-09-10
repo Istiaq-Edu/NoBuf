@@ -534,6 +534,24 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
+    it('scrub.progress: fraction of available frames from ANY source — always reported, not a loading cue', async () => {
+        // User request (2026-09-10): the card shows a DETERMINATE progress
+        // bar (available frames / total) at all times — network or cached.
+        // 120s video → 16 buckets. Seed 8 buckets → progress 0.5 exactly.
+        const h = renderScrub(makeFile({ id: 80, duration: 120 }), 100, true, true);
+        expect(h.last().scrub.progress).toBe(0); // nothing stored yet
+        for (let i = 0; i < 8; i++) {
+            __seedScrubBucketForTests(100, 80, i, 'data:image/jpeg;base64,X');
+        }
+        act(() => { h.last().handlers.onHoverStart(); });
+        // Hover triggers hydration; seeded buckets display instantly. Wait
+        // for the first frame then read progress (store-based, not hover-
+        // dependent, but the recompute rides display changes).
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        expect(h.last().scrub.progress).toBe(0.5); // 8 of 16
+        h.unmount();
+    });
+
     it("P2-3: failed /thumb attempts charge the failure floor to the budget", async () => {
         // Regression (review P2-3 + DIAG P-B): !resp.ok pulled up to 5MB
         // through /stream but charged the budget nothing, then only 512KB.

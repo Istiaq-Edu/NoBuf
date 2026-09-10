@@ -1037,9 +1037,14 @@ export interface ScrubDisplayState {
     /** True ONLY while a /thumb fetch is actually on the wire (network
      * fetch from Telegram dispatched, not yet settled). Distinct from
      * `pending` (dim-then-exact display state): disk hydration and
-     * cached-bucket ticks are `pending` but not `netFetching`. Drives
-     * the thin top progress line on the card. */
+     * cached-bucket ticks are `pending` but not `netFetching`. */
     netFetching: boolean;
+    /** Fraction of this card's preview frames that are AVAILABLE (session
+     * store / disk hydration / network — any source), 0..1. Drives the
+     * always-visible determinate top progress bar (user request 2026-09-10:
+     * progress bar, not a loading cue — reflects cache completeness, not
+     * network activity). Derived at the return site; never set directly. */
+    progress?: number;
 }
 
 /** Scrub fetch aborters per card-key (latest-wins: a new bucket request
@@ -1155,7 +1160,20 @@ export function useVideoScrub(
     const duration = file.duration ?? discoveredDuration;
     const canScrub = enabled && staticReady && scrubBucketCount(duration) > 0;
 
-    const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false });
+    const [display, setDisplay] = useState<ScrubDisplayState>({ dataUrl: null, dimmed: false, bucketIdx: null, pending: false, netFetching: false, progress: 0 });
+    // Progress bar value: stored frames / total bucket count for this card.
+    // Includes every source (network ok, disk hydration, session cache).
+    const [progress, setProgress] = useState(0);
+    const recomputeProgress = useCallback(() => {
+        const n = scrubBucketCount(duration);
+        if (n <= 0) { setProgress(0); return; }
+        const have = scrubBuckets.get(key)?.size ?? 0;
+        setProgress(Math.min(1, have / n));
+    }, [duration, key]);
+    // Recompute whenever a frame lands (storeBucket is module-level; the
+    // subscribers pattern below is the display-side hook). Simplest correct
+    // trigger: recompute on every scrub display change + hydration settle.
+    useEffect(() => { recomputeProgress(); }, [recomputeProgress, display.dataUrl, display.bucketIdx, display.pending]);
     // The auto-advance loop's current bucket (display source of truth);
     // null = not hovering (static thumb shown).
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
@@ -1458,7 +1476,7 @@ export function useVideoScrub(
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [hoverBucket, canScrub]);
 
-    return { scrub: display, handlers: { onHoverStart, onScrubEnd } };
+    return { scrub: { ...display, progress }, handlers: { onHoverStart, onScrubEnd } };
 }
 
 export interface VideoCardThumbState {
