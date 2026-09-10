@@ -263,6 +263,32 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         h.unmount();
     });
 
+    it('hover jobs jump the queue over static generation (priority fix, 2026-09-11)', async () => {
+        // Cold-start scenario: static-thumb generations for other cards
+        // occupy the pool (cap 2) and HANG; the user hovers a video. The
+        // scrub fetch must dispatch immediately — not queue behind statics.
+        const events: string[] = [];
+        const release: Record<string, () => void> = {};
+        const hangStatic = (id: string) => new Promise<void>((r) => { release[id] = r; });
+        __resetThumbModuleForTests();
+        const { __enqueueStaticForTests } = await import('../hooks/useVideoCardThumb');
+        // Two hanging statics fill the pool (cap 2).
+        __enqueueStaticForTests('100:900', async () => { events.push('S1-start'); await hangStatic('S1'); events.push('S1-end'); });
+        __enqueueStaticForTests('100:901', async () => { events.push('S2-start'); await hangStatic('S2'); events.push('S2-end'); });
+        await vi.waitFor(() => expect(events.filter(e => e.endsWith('start')).length).toBe(2));
+        // Scrub fetch resolves immediately.
+        let fetchCalls = 0;
+        vi.stubGlobal('fetch', vi.fn(async () => { fetchCalls++; return { ok: true, status: 200, headers: { get: () => null }, blob: async () => new Blob(['f'], { type: 'image/jpeg' }) } as unknown as Response; }));
+        const h = renderScrub(makeFile({ id: 777, duration: 120 }), 100, true, true);
+        act(() => { h.last().handlers.onHoverStart(); });
+        // The hover's bucket fetch runs WHILE both statics still hang.
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy(), { timeout: 3000 });
+        expect(events.filter(e => e.endsWith('start')).length).toBe(2); // statics still hanging
+        Object.values(release).forEach((r) => r());
+        await vi.waitFor(() => expect(events.filter(e => e.endsWith('end')).length).toBe(2));
+        h.unmount();
+    });
+
     it('restore-to-static: onScrubEnd clears the display', async () => {
         vi.stubGlobal('fetch', stubFetchOk('frame-A'));
         const h = renderScrub(makeFile({ id: 4 }), 100, true, true);

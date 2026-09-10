@@ -307,8 +307,29 @@ function pumpQueue(): void {
     // time; the other waits in the queue. Cross-message parallelism unchanged.
     const inflightBaseKeys = new Set<string>();
     for (const k of inflightGenKeys) inflightBaseKeys.add(k.split('#')[0]);
-    while (genActive < THUMB_POOL_MAX_CONCURRENT && genQueue.length > 0) {
-        const idx = genQueue.findIndex((j) => !inflightBaseKeys.has(j.key.split('#')[0]));
+    while (genQueue.length > 0) {
+        // PRIORITY FIX (2026-09-11, user-reported dead zone): scrub/hover
+        // jobs (key contains '#s' — display fetches AND lookahead
+        // prefetches) are the video the user is ACTIVELY WATCHING; static
+        // generation for other cards is background work. FIFO let cold-start
+        // static bursts (whole folder regenerating after a cache wipe) starve
+        // the hover for 7+ seconds — the pool was FULL of hanging statics and
+        // the hover queued behind them. Two changes:
+        //   1. queue priority: a queued scrub dispatches before queued statics;
+        //   2. reserved lane: ONE scrub may run even when the pool is at the
+        //      static cap (cap + 1 total in flight) — the loop header now
+        //      evaluates the EFFECTIVE cap (a scrub queued + none in flight
+        //      raises it by one), not the raw static cap. The backend's own
+        //      serialization (per-message 429 + global rate limiter) bounds
+        //      total wire; the extra lane exists only while a hover waits.
+        const anyScrubQueued = genQueue.some((j) => j.key.includes('#s'));
+        const scrubInFlight = [...inflightGenKeys].some((k) => k.includes('#s'));
+        const effectiveCap = anyScrubQueued && !scrubInFlight
+            ? THUMB_POOL_MAX_CONCURRENT + 1
+            : THUMB_POOL_MAX_CONCURRENT;
+        if (genActive >= effectiveCap) return;
+        const scrubIdx = genQueue.findIndex((j) => j.key.includes('#s') && !inflightBaseKeys.has(j.key.split('#')[0]));
+        const idx = scrubIdx >= 0 ? scrubIdx : genQueue.findIndex((j) => !inflightBaseKeys.has(j.key.split('#')[0]));
         if (idx < 0) return; // every queued job's message is busy — wait
         const job = genQueue.splice(idx, 1)[0];
         // Playback gate: pause ALL dispatch while streaming/downloading.
@@ -709,6 +730,12 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
 /** Test seam: drive the real fetchTierC directly (outcome classification). */
 export function __fetchTierCForTests(ctx: TierCContext): Promise<TierCOutcome> {
     return fetchTierC(ctx);
+}
+
+/** Test seam: enqueue a STATIC-priority job (no '#s' lane tag) directly —
+ * for priority-dispatch tests (hover jobs must outrank queued statics). */
+export function __enqueueStaticForTests(key: string, run: () => Promise<void>): boolean {
+    return enqueueGeneration(key, run);
 }
 
 /** Test seam: keys currently scheduled for a deferred re-run (assert
