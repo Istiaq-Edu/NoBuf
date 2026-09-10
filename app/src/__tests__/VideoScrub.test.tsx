@@ -540,15 +540,18 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         // 120s video → 16 buckets. Seed 8 buckets → progress 0.5 exactly.
         const h = renderScrub(makeFile({ id: 80, duration: 120 }), 100, true, true);
         expect(h.last().scrub.progress).toBe(0); // nothing stored yet
+        // Seed WITHOUT hovering (no display change, no hydration): the
+        // progress trigger must fire from the store mutation alone — this
+        // is the Bug-1 regression (bar sat stale at 0 because recompute
+        // only rode display swaps).
         for (let i = 0; i < 8; i++) {
-            __seedScrubBucketForTests(100, 80, i, 'data:image/jpeg;base64,X');
+            act(() => { __seedScrubBucketForTests(100, 80, i, 'data:image/jpeg;base64,X'); });
         }
+        await vi.waitFor(() => expect(h.last().scrub.progress).toBe(0.5)); // 8 of 16
         act(() => { h.last().handlers.onHoverStart(); });
-        // Hover triggers hydration; seeded buckets display instantly. Wait
-        // for the first frame then read progress (store-based, not hover-
-        // dependent, but the recompute rides display changes).
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
-        expect(h.last().scrub.progress).toBe(0.5); // 8 of 16
+        expect(h.last().scrub.progress).toBe(0.5); // unchanged by display
+        // A corrupt-bucket evict must also recompute (10/16 after +2 -1... seed 9,10 then evict 0 → 10/16... keep simple: evict nothing here; assert eviction path separately below)
         h.unmount();
     });
 

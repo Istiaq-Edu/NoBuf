@@ -169,7 +169,12 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                         <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
                     </div>
                 ) : displaySrc ? (
-                    <div className="absolute inset-0">
+                    <div className="absolute inset-0 bg-black">
+                        {/* bg-black (user request 2026-09-10): the dim state
+                            drops the frame to opacity 0.4 — without an
+                            opaque base the dark-green card surface
+                            (#0a5730) showed through as a green tint during
+                            fetches. Black keeps dimming neutral. */}
                         <img
                             src={displaySrc}
                             alt={file.name}
@@ -198,7 +203,7 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             bottom info bar carries its own gradient. */}
                     </div>
                 ) : isVideo && videoThumb.status === 'generating' ? (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center p-4 gap-3">
+                    <div className="absolute inset-0 bg-black flex flex-col items-center justify-center p-4 gap-3">
                         <FileTypeIcon filename={file.name} size="lg" className="opacity-30" />
                         <span data-testid="thumb-loading" className="text-sm font-medium text-nobuf-subtext select-none">
                             Thumbnail<span className="animate-blink">.....</span>

@@ -291,6 +291,8 @@ export function __resetThumbModuleForTests(): void {
     scrubAborters.clear();
     for (const set of scrubResetTriggers.values()) set.clear();
     scrubResetTriggers.clear();
+    for (const set of scrubProgressTriggers.values()) set.clear();
+    scrubProgressTriggers.clear();
     diskHydratedKeys.clear();
     diskHydrating.clear();
 }
@@ -836,6 +838,8 @@ function storeBucket(key: string, idx: number, dataUrl: string): void {
         scrubBuckets.delete(lru);
         scrubCooldowns.delete(lru);
     }
+    // Progress bar: a frame became available (any source) — notify cards.
+    fireProgressTriggers(key);
 }
 
 // ─── F4: disk persistence for scrub buckets ───────────────────────────────
@@ -1065,6 +1069,15 @@ const pendingScrubRetries = new Map<string, ReturnType<typeof setTimeout>>();
 /** Per-key callbacks resetting a mounted scrub hook's display to static
  * (fired by evictScrubBucket on corrupt bucket frames). */
 const scrubResetTriggers = new Map<string, Set<() => void>>();
+/** Per-key callbacks recomputing a card's frame-availability progress
+ * (fired by storeBucket/evictScrubBucket — the store is module-level, so
+ * instances learn about new frames only through these). */
+const scrubProgressTriggers = new Map<string, Set<() => void>>();
+
+function fireProgressTriggers(key: string): void {
+    const set = scrubProgressTriggers.get(key);
+    if (set) for (const fn of [...set]) fn();
+}
 
 function registerScrubReset(key: string, fn: () => void): () => void {
     let set = scrubResetTriggers.get(key);
@@ -1109,6 +1122,8 @@ export function evictScrubBucket(
     scrubBuckets.get(key)?.delete(bucketIdx);
     const set = scrubResetTriggers.get(key);
     if (set) for (const fn of [...set]) fn();
+    // Progress bar: a frame went away (corrupt evict) — recompute.
+    fireProgressTriggers(key);
 }
 
 /**
@@ -1170,10 +1185,26 @@ export function useVideoScrub(
         const have = scrubBuckets.get(key)?.size ?? 0;
         setProgress(Math.min(1, have / n));
     }, [duration, key]);
-    // Recompute whenever a frame lands (storeBucket is module-level; the
-    // subscribers pattern below is the display-side hook). Simplest correct
-    // trigger: recompute on every scrub display change + hydration settle.
-    useEffect(() => { recomputeProgress(); }, [recomputeProgress, display.dataUrl, display.bucketIdx, display.pending]);
+    // Progress bar recompute triggers (Bug-1 fix, 2026-09-10):
+    // (1) subscribe to the module-level store — storeBucket/evict fire
+    //     scrubProgressTriggers; without this the bar only updated on
+    //     display swaps and sat stale at 0% on disk-cached cards;
+    // (2) mount/recompute-identity changes (covers hydration settle);
+    // (3) hydration completion (disk buckets land via a different path
+    //     that calls setDisplay, but be explicit and cheap).
+    useEffect(() => {
+        recomputeProgress();
+        let set = scrubProgressTriggers.get(key);
+        if (!set) {
+            set = new Set();
+            scrubProgressTriggers.set(key, set);
+        }
+        set.add(recomputeProgress);
+        return () => {
+            set!.delete(recomputeProgress);
+            if (set!.size === 0) scrubProgressTriggers.delete(key);
+        };
+    }, [key, recomputeProgress]);
     // The auto-advance loop's current bucket (display source of truth);
     // null = not hovering (static thumb shown).
     const [hoverBucket, setHoverBucket] = useState<number | null>(null);
