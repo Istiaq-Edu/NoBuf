@@ -1544,8 +1544,9 @@ async fn stream_media(
                                 Ok(()) => {
                                     let data_path = cache_mgr_clone.data_path(subscriber_msg);
                                     rewrite_ts_stream_in_buf(&mut buf, read_offset, &cache_mgr_clone, subscriber_msg, Some(&data_path));
-                                    bytes_remaining -= read_len as u64;
-                                    read_offset += read_len as u64;
+                                    // No read_offset/bytes_remaining updates: the stream
+                                    // ends immediately after this final yield (the
+                                    // loop is already exited; nothing reads them).
                                     yield Ok::<_, actix_web::Error>(web::Bytes::from(buf));
                                 }
                                 Err(e) => {
