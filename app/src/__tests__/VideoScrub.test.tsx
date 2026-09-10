@@ -575,7 +575,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         let sawDefer = false;
         for (let i = 0; i < 7; i++) {
             __clearTierCGatesForTests();
-            const out = await __fetchTierCForTests({ folderId: 100, messageId: 93, duration: 60, seekTime: 1, scrub: true });
+            const out = await __fetchTierCForTests({ folderId: 100, messageId: 93, duration: 60, seekTime: 1 });
             if (out.kind === 'defer') {
                 expect(i).toBe(6); // first defer at exactly the 7th call
                 sawDefer = true;
@@ -598,11 +598,13 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
             blob: async () => new Blob([new Uint8Array(4096)], { type: 'image/jpeg' }),
         } as unknown as Response)));
         __clearTierCGatesForTests();
+        // Static context (scrub fetches are budget-exempt since the
+        // 2026-09-10 freeze fix — they're the user-watched hover preview).
         let sawDefer = false;
         for (let i = 0; i < 7; i++) {
             __clearTierCGatesForTests();
             const outcome = await __fetchTierCForTests({
-                folderId: 100, messageId: 555, duration: 3600, seekTime: 60 + i, scrub: true,
+                folderId: 100, messageId: 555, duration: 3600, seekTime: 60 + i,
             });
             if (outcome.kind === 'defer') {
                 expect(i).toBe(6); // first defer at exactly the 7th call
@@ -623,7 +625,7 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
             blob: async () => new Blob([new Uint8Array(4096)], { type: 'image/jpeg' }),
         } as unknown as Response)));
         const cached = await __fetchTierCForTests({
-            folderId: 100, messageId: 556, duration: 3600, seekTime: 1, scrub: true,
+            folderId: 100, messageId: 556, duration: 3600, seekTime: 1,
         });
         expect(cached.kind).toBe('ok');
     });

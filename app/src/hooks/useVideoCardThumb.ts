@@ -535,7 +535,15 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
     // Budget gate (spec §2.5): over the 30MB/min rolling window → defer
     // until the window drains (≤60s). NOT a failure — the card stays
     // 'generating' and the requeued job retries fresh.
-    if (tierCBudgetRemaining(Date.now()) <= 0) {
+    // FIX (2026-09-10, live regression): SCRUB fetches are exempt — they
+    // are the hover-preview the user is actively watching; the e3e10ef
+    // honest-budget change (5MB/frame charge) let ~6 frames drain the
+    // window, after which every hover frame deferred 60s and the preview
+    // FROZE mid-hover (live-reproduced: 3 fetches in 11s, then nothing).
+    // The loop's own 600ms cadence + per-message serialization + the 300ms
+    // pacing floor already bound scrub wire rate; the budget still governs
+    // STATIC thumbnails and charges scrub wire for the record.
+    if (!ctx.scrub && tierCBudgetRemaining(Date.now()) <= 0) {
         return { kind: 'defer', dueAt: Date.now() + 60_000 };
     }
     const enabled = await tierCEnabled();
