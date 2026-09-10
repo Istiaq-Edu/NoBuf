@@ -46,7 +46,13 @@ export const THUMB_TIER_C_BUDGET_BYTES_PER_MIN = 30 * 1024 * 1024;
  * network seek pulls at least one Telegram chunk (~512KB) through the
  * serialized download pipe; the JPEG blob (2-8KB) alone under-counts the
  * real transfer by 2-3 orders of magnitude. */
-export const THUMB_WIRE_FLOOR_STREAM_SRC = 512 * 1024;
+// DIAG-FIX (P-B, 2026-09-10): the floor is the /thumb request's TRUE
+// worst-case wire cost — its /stream input is clamped to max_bytes=5MB and
+// ffmpeg early-exits once it has the frame (1-4MB realized). The old 512KB
+// floor under-counted real wire 4-5x, so the 30MB/min budget never bound
+// (session: ~46.5MB charged vs ~150-260MB real). Over-charging is the safe
+// direction: the budget defers rather than silently overspends.
+export const THUMB_WIRE_FLOOR_STREAM_SRC = 5 * 1024 * 1024;
 /** Backoff for retryable tier-C failures (503/429/network). */
 export const TIER_C_RETRY_DELAY_MS = 30_000;
 /** Max retryable attempts per key before the session-failed mark. */
@@ -545,7 +551,10 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
     const controller = new AbortController();
     const aborter = () => controller.abort();
     inflightTierC.add(aborter);
-    const timeout = setTimeout(() => controller.abort(), 15_000);
+    // DIAG-FIX (P-B): 30s to match the backend's /thumb ffmpeg budget
+    // (was 15s, racing the server's own 15s — the client abort fired
+    // first and converted slow-but-succeeding extractions into failures).
+    const timeout = setTimeout(() => controller.abort(), 30_000);
     // Latest-wins external abort (scrub supersede): route into the same
     // controller so a bucket swap cancels the stale fetch mid-flight.
     let externallyCancelled = false;
@@ -592,6 +601,9 @@ async function fetchTierC(ctx: TierCContext): Promise<TierCOutcome> {
             // /stream input (up to max_bytes pulled through the pipe) —
             // charge a failure floor so the 30MB/min budget sees it. Without
             // this, ~20 failing cards ≈ 100MB/30min of unaccounted wire.
+            // DIAG-FIX (P-B): the floor is now the full 5MB request cap —
+            // the two observed 15s timeouts pulled 10-25MB each while being
+            // charged 0.5MB.
             tierCSpend.push([Date.now(), THUMB_WIRE_FLOOR_STREAM_SRC]);
             outcome = { kind: 'failed' };
             return outcome;

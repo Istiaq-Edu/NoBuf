@@ -1270,7 +1270,36 @@ async fn stream_media(
     // cached_only 503 above: that check is whole-request (fires for any
     // not-fully-cached range — review R1) and would kill ffmpeg's 0-EOF
     // request instantly.
-    let cached_prefix_mode = query.cached_prefix.unwrap_or(false);
+    let cached_prefix_mode = query.cached_prefix.unwrap_or(false)
+        // DIAG-FIX (P-A, 2026-09-10): metadata header probes. A fresh ffmpeg
+        // per /thumb re-reads the MKV header on every bucket; when the cached
+        // run covers >=1MB but < the requested window, the remainder fell
+        // into the Telegram-fallback dance, which ffmpeg abandons mid-body —
+        // burning a semaphore slot + throttle interval per probe (~10-30%
+        // wire waste + the contention behind the two 15s static timeouts).
+        // For metadata sources reading from the file head, serve the cached
+        // prefix and end short — ffmpeg gets its header bytes and re-seeks.
+        // UNCACHED bucket seeks are untouched: they start mid-file, far from
+        // byte 0, and keep the full fallback.
+        || {
+            let is_meta_source = matches!(query.source_id.as_deref(), Some("thumbnail") | Some("duration"));
+            is_meta_source && start_byte <= 1024 * 1024 && {
+                if let Some(ref cache_mgr) = **cache {
+                    let _lock = cache_mgr.lock_meta(message_id).await;
+                    let cached_end = cache_mgr.load_meta(message_id)
+                        .map(|m| m.cached_ranges.iter()
+                            .filter(|(s, _)| *s <= start_byte)
+                            .map(|(_, e)| *e)
+                            .max()
+                            .unwrap_or(0))
+                        .unwrap_or(0);
+                    drop(_lock);
+                    cached_end >= start_byte + 1024 * 1024 // >=1MB cached run
+                } else {
+                    false
+                }
+            }
+        };
 
     // === COORDINATOR: Check if an active SEQUENTIAL download already covers our range ===
     // Bug #6 fix: overlapping range requests subscribe to existing downloads instead of
@@ -1915,6 +1944,56 @@ async fn stream_media(
             // Track write success per chunk; skip meta/progress publish on
             // any chunk that failed to persist.
             let mut cache_writes_failed = false;
+            // DIAG-FIX (P-D, 2026-09-10): pending ranges must survive a
+            // dropped generator. ffmpeg exits as soon as it has its bytes →
+            // actix drops the async_stream body mid-await → the post-loop
+            // flush never executes → downloaded chunks stay invisible to
+            // meta. This guard flushes them from Drop (spawned on the
+            // runtime — Drop cannot await; same pattern as DownloadGuard).
+            let pending_for_guard: Arc<StdMutex<Vec<(u64, u64)>>> = Arc::new(StdMutex::new(Vec::new()));
+            let pending_guard_clone = pending_for_guard.clone();
+            struct PendingRangesGuard {
+                pending: Arc<StdMutex<Vec<(u64, u64)>>>,
+                cache_mgr: Option<Arc<StreamCacheManager>>,
+                message_id: i32,
+            }
+            impl Drop for PendingRangesGuard {
+                fn drop(&mut self) {
+                    if self.pending.lock().map(|mut p| p.is_empty()).unwrap_or(true) {
+                        return; // nothing to flush — normal exit path already did
+                    }
+                    let Some(ref cache_mgr) = self.cache_mgr else { return };
+                    let pending = self.pending.lock().ok().map(|mut p| std::mem::take(&mut *p));
+                    let Some(pending) = pending else { return };
+                    let cm = cache_mgr.clone();
+                    let msg_id = self.message_id;
+                    // At shutdown the runtime may be gone; only spawn when one
+                    // exists (the map is torn down then anyway).
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _lock = cm.lock_meta(msg_id).await;
+                            if let Some(mut meta) = cm.load_meta(msg_id) {
+                                meta.cached_ranges.extend(pending);
+                                merge_ranges(&mut meta.cached_ranges);
+                                if let Err(e) = cm.save_meta(&meta) {
+                                    log::warn!("[STREAM-FALLBACK] Drop-flush meta save failed for msg {}: {}", msg_id, e);
+                                }
+                                let complete = meta.is_complete();
+                                drop(_lock);
+                                if complete {
+                                    let cm_inner = Arc::unwrap_or_clone(cm.clone());
+                                    crate::server::maybe_spawn_complete_subtitle_promotion(cm_inner, msg_id);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            let _pending_ranges_guard = PendingRangesGuard {
+                pending: pending_guard_clone,
+                cache_mgr: cache_mgr_for_stream.clone().map(Arc::new),
+                message_id,
+            };
             let mut first_chunk = true;
             let mut current_offset = fallback_start;
             let mut iter = download_iter;
@@ -2003,12 +2082,21 @@ async fn stream_media(
                         if let Some(ref cache_mgr) = cache_mgr_for_stream {
                             if !cache_writes_failed {
                             pending_ranges.push((current_offset, chunk_range_end));
+                            if let Ok(mut g) = pending_for_guard.lock() { g.push((current_offset, chunk_range_end)); }
                             // Flush meta every 1MB (2 chunks) instead of 4MB (8 chunks).
                             // The green prebuffer bar polls cmd_get_cache_status every 500ms.
                             // With 4MB batching, the first seek's data isn't visible until
                             // 4MB is downloaded (~8s at 500KB/s) → bar appears empty on
                             // first seek. With 1MB batching, data is visible after ~2s.
-                            if pending_ranges.len() >= 2 || is_last || chunk_range_end >= end_byte {
+                            // DIAG-FIX (P-D, 2026-09-10): flush after the FIRST
+                            // chunk too. ffmpeg disconnects mid-body once it
+                            // has its bytes; with a 2-chunk (1MB) batch the
+                            // disconnect lands inside the window and the
+                            // post-loop flush never runs (dropped generator)
+                            // — the bytes are on disk but meta never learns,
+                            // so every later request re-bootstraps the same
+                            // 5MB (observed: msg 84, nine identical cycles).
+                            if !pending_ranges.is_empty() || is_last || chunk_range_end >= end_byte {
                                 let _lock = cache_mgr.lock_meta(message_id).await;
                                 let mut meta = match cache_mgr.load_meta(message_id) {
                                     Some(m) => m,
@@ -2096,7 +2184,11 @@ async fn stream_media(
                 if let Some(ref cache_mgr) = cache_mgr_for_stream {
                     let _lock = cache_mgr.lock_meta(message_id).await;
                     if let Some(mut meta) = cache_mgr.load_meta(message_id) {
-                        meta.cached_ranges.extend(pending_ranges);
+                        meta.cached_ranges.extend(pending_ranges.drain(..));
+                        // DIAG-FIX (P-D): the drop-guard's buffer must also be
+                        // drained on the NORMAL exit — otherwise the guard
+                        // double-flushes (its ranges are already merged).
+                        if let Ok(mut g) = pending_for_guard.lock() { g.clear(); }
                         merge_ranges(&mut meta.cached_ranges);
                         if let Err(e) = cache_mgr.save_meta(&meta) {
                             log::warn!("[STREAM-FALLBACK] Final meta flush failed for msg {}: {}", message_id, e);
@@ -8062,6 +8154,48 @@ async fn remux_hover_thumb(
             }
         }
     }
+    // DIAG-FIX (P-C, 2026-09-10): legacy durations.json entries (all created
+    // before aca8ff9) permanently lack the v: bound — the cache-hit path
+    // never probes, so tail buckets (t > 0.9*container) clamp to
+    // container*0.98 and overshoot whenever the video stream ends >2% before
+    // the container (msg 109: 5 of 48 buckets 502'd with 30s definitive
+    // cooldowns, no self-heal). Heal lazily: on a tail-region request with a
+    // known container duration and no v: yet, run the 2s probe ONCE, persist
+    // the result (or the -1.0 sentinel when the container exposes no
+    // per-stream duration), and clamp with it from then on.
+    if probed_video_duration <= 1.0 {
+        let container_known = discovered_duration
+            .or(query.duration)
+            .filter(|d| *d > 1.0);
+        let in_tail_region = container_known
+            .map(|c| t_requested > 0.9 * c)
+            .unwrap_or(false);
+        let not_sentinel = crate::commands::video_thumb::cached_video_duration(folder_id_num, message_id)
+            .map(|vd| vd != -1.0)
+            .unwrap_or(true);
+        if in_tail_region && not_sentinel {
+            let probed = if let Ok(ffprobe) = crate::ffmpeg_util::ensure_ffprobe() {
+                run_stream_probe(
+                    &ffprobe,
+                    &input_source,
+                    "5M",
+                    "2000000",
+                    message_id,
+                ).await
+            } else {
+                StreamProbeResult::default()
+            };
+            if probed.video_duration > 1.0 {
+                probed_video_duration = probed.video_duration;
+                crate::commands::video_thumb::store_video_duration_global(folder_id_num, message_id, probed.video_duration);
+                log::info!("[THUMB] msg {}: tail-region heal — video duration {:.1}s (was unbounded)", message_id, probed.video_duration);
+            } else {
+                // Negative-cache: the container exposes no per-stream
+                // duration; don't re-probe on every tail request.
+                crate::commands::video_thumb::store_video_duration_global(folder_id_num, message_id, -1.0);
+            }
+        }
+    }
 
     let ffmpeg_path = match crate::ffmpeg_util::ensure_ffmpeg() {
         Ok(p) => p,
@@ -8121,7 +8255,11 @@ async fn remux_hover_thumb(
     cmd.kill_on_drop(true);
 
     let started = std::time::Instant::now();
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    // DIAG-FIX (P-B, 2026-09-10): 15s → 30s. The observed static-thumb
+    // timeouts were contention/latency-bound (serialized download pipe +
+    // 300ms-spaced GetFile limiter), not window-size-bound; statics are
+    // one-shot per card so the longer deadline carries no livelock risk.
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(30), async {
         cmd.output().await
     }).await {
         Ok(Ok(o)) => o,
@@ -8130,7 +8268,7 @@ async fn remux_hover_thumb(
             return HttpResponse::InternalServerError().body(format!("ffmpeg spawn failed: {}", e));
         }
         Err(_) => {
-            log::warn!("[THUMB] msg {} t={:.1}: ffmpeg timed out after 15s (uncached region on slow network)", message_id, t);
+            log::warn!("[THUMB] msg {} t={:.1}: ffmpeg timed out after 30s (uncached region on slow network)", message_id, t);
             return HttpResponse::GatewayTimeout().body("Thumbnail extraction timed out");
         }
     };

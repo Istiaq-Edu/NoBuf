@@ -525,39 +525,35 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
     });
 
     it("P2-3: failed /thumb attempts charge the failure floor to the budget", async () => {
-        // Regression (review P2-3): !resp.ok (502/504) pulled up to 5MB
-        // through /stream but charged the 30MB/min budget NOTHING. Now every
-        // failed attempt charges THUMB_WIRE_FLOOR_STREAM_SRC.
+        // Regression (review P2-3 + DIAG P-B): !resp.ok pulled up to 5MB
+        // through /stream but charged the budget nothing, then only 512KB.
+        // The floor is now the full 5MB request cap: 6 failures exhaust the
+        // 30MB budget, the 7th defers.
         let n = 0;
         vi.stubGlobal('fetch', vi.fn(async () => {
             n++;
             return { ok: false, status: 502, headers: { get: () => null }, blob: async () => new Blob() };
         }));
         __clearTierCGatesForTests();
-        // 60 failures at the 512KB floor exhaust the 30MB budget exactly;
-        // the 61st must defer (budget gate) rather than dispatch. Clear the
-        // pacing stamps each iteration (frozen fake time would otherwise
-        // defer every call after the first); the budget spend persists.
         let sawDefer = false;
-        for (let i = 0; i < 61; i++) {
+        for (let i = 0; i < 7; i++) {
             __clearTierCGatesForTests();
             const out = await __fetchTierCForTests({ folderId: 100, messageId: 93, duration: 60, seekTime: 1, scrub: true });
             if (out.kind === 'defer') {
-                expect(i).toBe(60); // first defer at exactly the 61st call
+                expect(i).toBe(6); // first defer at exactly the 7th call
                 sawDefer = true;
                 break;
             }
             expect(out.kind).toBe('failed'); // every dispatched call fails
         }
         expect(sawDefer).toBe(true);
-        expect(n).toBe(60); // 60 wire hits, the 61st deferred
+        expect(n).toBe(6); // 6 wire hits, the 7th deferred
     });
 
-    it("F2': stream-sourced frames charge the 512KB wire floor to the budget; cache-sourced charge the JPEG size", async () => {
-        // The honest-budget fix: the /thumb response's X-Thumb-Source header
-        // decides the charge. 61 stream frames at 512KB floor exhaust the
-        // 30MB/min budget (61 * 512KB = 30.5MB > 30MB); the 62nd defers.
-        // With the OLD blob-size accounting (4KB JPEGs), nothing ever bound.
+    it("F2': stream-sourced frames charge the 5MB wire floor to the budget; cache-sourced charge the JPEG size", async () => {
+        // DIAG-FIX (P-B): the floor is now the /thumb request's full 5MB
+        // window (its /stream input is clamped to max_bytes=5MB). 6 frames
+        // at 5MB exhaust the 30MB budget exactly; the 7th defers.
         let n = 0;
         vi.stubGlobal('fetch', vi.fn(async () => ({
             ok: true, status: 200,
@@ -565,33 +561,34 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
             blob: async () => new Blob([new Uint8Array(4096)], { type: 'image/jpeg' }),
         } as unknown as Response)));
         __clearTierCGatesForTests();
-        // Drive 61 direct fetchTierC calls (scrub mode). Clear the PACING
-        // stamps each iteration (fake time is frozen — the 300ms dispatch
-        // floor would otherwise defer every call after the first); the
-        // budget spend (tierCSpend) is NOT cleared, so only the budget binds.
         let sawDefer = false;
-        for (let i = 0; i < 61; i++) {
+        for (let i = 0; i < 7; i++) {
             __clearTierCGatesForTests();
             const outcome = await __fetchTierCForTests({
-                folderId: 100,
-                messageId: 555,
-                duration: 3600,
-                seekTime: 60 + i,
-                scrub: true,
+                folderId: 100, messageId: 555, duration: 3600, seekTime: 60 + i, scrub: true,
             });
             if (outcome.kind === 'defer') {
-                // First defer must be at exactly the 61st call (60 calls
-                // charged = 30MB exactly; 61st exceeds → defer).
-                expect(i).toBe(60);
+                expect(i).toBe(6); // first defer at exactly the 7th call
                 sawDefer = true;
                 break;
             }
             expect(outcome.kind).toBe('ok');
         }
-        // VACUOUS-PASS GUARD: without the wire floor (blob-size accounting),
-        // 61 frames charge 244KB and the budget NEVER defers — the old
-        // decorative-budget bug. This assertion is what kills that mutant.
         expect(sawDefer).toBe(true);
+        // Cache-sourced frames charge only the JPEG size (4KB), never the
+        // floor. Fresh budget (the drain above consumed all 30MB) — a 4KB
+        // JPEG charge must sail through where a 5MB floor frame would defer.
+        __resetThumbModuleForTests();
+        __clearTierCGatesForTests();
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true, status: 200,
+            headers: { get: (k: string) => (k === 'x-thumb-source' ? 'cache' : null) },
+            blob: async () => new Blob([new Uint8Array(4096)], { type: 'image/jpeg' }),
+        } as unknown as Response)));
+        const cached = await __fetchTierCForTests({
+            folderId: 100, messageId: 556, duration: 3600, seekTime: 1, scrub: true,
+        });
+        expect(cached.kind).toBe('ok');
     });
 
     it('F4: first hover hydrates buckets from the disk cache (cmd_get_scrub_buckets) and persists fetched frames (cmd_cache_scrub_bucket)', async () => {

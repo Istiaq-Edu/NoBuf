@@ -439,12 +439,21 @@ describe('fetchTierC outcome classification (stubbed fetch)', () => {
         expect(out.kind).toBe('retryable');
     });
 
-    it('15s timeout → failed (fake timers)', async () => {
+    it('30s timeout → failed (fake timers; raised from 15s to match the backend ffmpeg budget)', async () => {
         vi.useFakeTimers();
         vi.stubGlobal('fetch', stubFetchHangUntilAbort());
         const p = __fetchTierCForTests({ folderId: 100, messageId: 13, duration: 60 });
         await vi.advanceTimersByTimeAsync(0); // flush microtasks: fetch starts, timer arms
-        await vi.advanceTimersByTimeAsync(15_000);
+        // At 16s the fetch must STILL be pending — the old 15s client abort
+        // would already have fired (this kills the timeout-revert mutant).
+        let settledEarly = false;
+        p.then(() => { settledEarly = true; }, () => { settledEarly = true; });
+        await vi.advanceTimersByTimeAsync(16_000);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(settledEarly).toBe(false);
+        // At 30s+1s the abort fires and the outcome is 'failed'.
+        await vi.advanceTimersByTimeAsync(14_001);
+        await vi.advanceTimersByTimeAsync(1_001); // abort microtask + catch settle
         const out = await p;
         expect(out.kind).toBe('failed');
     });
