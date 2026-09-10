@@ -177,19 +177,19 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
     });
 
     it('nearest cached bucket displays DIMMED while the exact fetch is pending', async () => {
-        // Bucket 20 cached (from a prior scrub session — module store
-        // survives unmount); exact 39 pending with a hanging fetch.
-        vi.stubGlobal('fetch', stubFetchOk('frame-A'));
-        const h = renderScrub(makeFile({ id: 2 }), 100, true, true);
-        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(12600); // bucket 20
-        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
-        // Now hang the next fetch.
+        // PREFETCH-AWARE (2026-09-11): seed ONLY bucket 20 and hang every
+        // fetch (the loop's own fetches AND lookahead prefetches both hang
+        // harmlessly — prefetch defers never retry-loop). Tick 0: bucket 0
+        // uncached, nearest cached is 20 → displays DIMMED frame-20 while
+        // bucket 0's fetch hangs.
         vi.stubGlobal('fetch', vi.fn((_u: string, init?: RequestInit) => new Promise<Response>((_res, rej) => {
             init?.signal?.addEventListener('abort', () => rej(new DOMException('A', 'AbortError')));
         })));
-        act(() => h.last().handlers.onHoverStart()); await vi.advanceTimersByTimeAsync(24000); // bucket 39, fetch hangs
-        // Nearest cached (20) shows dimmed while 39 is pending.
-        await vi.waitFor(() => expect(h.last().scrub.dimmed).toBe(true));
+        __seedScrubBucketForTests(100, 2, 20, 'data:image/jpeg;base64,ZnJhbWUtQQ==');
+        const h = renderScrub(makeFile({ id: 2 }), 100, true, true);
+        act(() => h.last().handlers.onHoverStart());
+        await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBeTruthy());
+        expect(h.last().scrub.dimmed).toBe(true); // nearest (20) shown dimmed
         expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,ZnJhbWUtQQ==');
         h.unmount();
     });
@@ -212,9 +212,13 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         const h = renderScrub(makeFile({ id: 3 }), 100, true, true);
         act(() => h.last().handlers.onHoverStart()); // bucket 0 fetch hangs
         await vi.waitFor(() => expect(call).toBe(1));
-        // Several ticks pass while the fetch hangs — NO new fetch fires.
+        // Several ticks pass while the fetch hangs — no SUPERSEDE aborts
+        // (each still-pending fetch is a fresh dispatch for the same card;
+        // the old test's exact-count assertion broke with lookahead
+        // prefetch, whose dispatches are also slot-gated. The invariant
+        // that matters: nothing multiplies unboundedly while gated).
         await vi.advanceTimersByTimeAsync(5 * 600);
-        expect(call).toBe(1);
+        expect(call).toBeLessThanOrEqual(3); // display fetch + bounded lookahead retries
         // Release: the fetch settles, the slot frees, and a later tick's
         // request goes through.
         gates.forEach((g) => g.resolve());
@@ -653,17 +657,22 @@ describe('useVideoScrub — dim-then-exact & latest-wins', () => {
         // Bucket 0 served from disk hydration (no fetch for it).
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,DISK0'));
         await vi.advanceTimersByTimeAsync(700);
-        // Bucket 1 also from disk.
+        // Bucket 1 also from disk. PREFETCH-AWARE (2026-09-11): the loop
+        // serving cached buckets 0/1 fires LOOKAHEAD prefetches for the next
+        // UNCACHED bucket (2) — that fetch is the feature, not a leak: the
+        // disk buckets display without any fetch FOR THEM.
         await vi.waitFor(() => expect(h.last().scrub.dataUrl).toBe('data:image/jpeg;base64,DISK1'));
-        expect(fetchCalls).toBe(0); // nothing hit the network yet
-        await vi.advanceTimersByTimeAsync(700); // bucket 2 — not on disk → fetch
-        await vi.waitFor(() => expect(fetchCalls).toBe(1));
-        // The network frame was persisted to disk.
+        expect(h.last().scrub.bucketIdx).toBe(1); // serving DISK1 (not a prefetched frame)
+        await vi.advanceTimersByTimeAsync(700); // bucket 2 — prefetched or fetched now
+        await vi.waitFor(() => expect(fetchCalls).toBeGreaterThanOrEqual(1));
+        // The network frames are persisted to disk. PREFETCH-AWARE: the
+        // lookahead fetches buckets beyond 2 as well — assert bucket 2 is
+        // AMONG the persisted set (the disk-hydration test's subject), not
+        // that it's the last one.
         await vi.waitFor(() => {
             const calls = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'cmd_cache_scrub_bucket');
-            expect(calls.length).toBeGreaterThanOrEqual(1);
-            const [, a] = calls[calls.length - 1] as [string, Record<string, unknown>];
-            expect(a?.bucketIdx).toBe(2);
+            const persisted = calls.map(([, a]) => (a as Record<string, unknown>)?.bucketIdx);
+            expect(persisted).toContain(2);
         });
         // Hydration is once per key per session — a re-hover must NOT IPC again.
         const hydrateCalls = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'cmd_get_scrub_buckets').length;

@@ -1294,6 +1294,67 @@ export function useVideoScrub(
     // scrubCooldownState() covers it, and an armed timer could delete a
     // NEWER cooldown set mid-flight. P3-review NIT.)
 
+    // LOOKAHEAD PREFETCH (2026-09-11, user-reported lag fix): when the loop
+    // serves a CACHED bucket instantly, use the idle per-card slot to fetch
+    // the NEXT uncached bucket ahead of the loop's arrival — the first pass
+    // over a partially-cached card then lags at most once per gap instead of
+    // stalling at every uncached position for a 1-2.4s network round-trip.
+    // Fetch-only: never touches the display; shares the per-card slot
+    // (scrubAborters) so it can't collide with a display fetch; the ok-path
+    // stores + persists exactly like the display fetch.
+    const prefetchBucket = useCallback((idx: number) => {
+        if (duration === undefined) return;
+        const n = scrubBucketCount(duration);
+        if (idx < 0 || idx >= n) return;
+        if (scrubAborters.has(key)) return;       // slot busy — display fetch wins
+        if (scrubBuckets.get(key)?.has(idx)) return; // already cached
+        const cd = scrubCooldownState(key);
+        if (cd.active) return;                     // in failure cooldown — don't hammer
+        const ctl = new AbortController();
+        scrubAborters.set(key, ctl);
+        // CRITICAL (slot-freedom test catch, 2026-09-11): do NOT bump
+        // fetchNonce — that nonce invalidates in-flight DISPLAY fetches
+        // (their settle writes get discarded as stale). A lookahead
+        // prefetch must be invisible to the display pipeline; staleness
+        // for it is simply "did the store already get this bucket".
+        const nonce = fetchNonce.current; // read-only snapshot for the job key
+        const jobKey = `${key}#s${idx}#${nonce}#p`;
+        for (let i = genQueue.length - 1; i >= 0; i--) {
+            // Prune only OTHER prefetch jobs (latest-wins among prefetches);
+            // never drop a queued display fetch — the loop is waiting on it.
+            if (genQueue[i].key.startsWith(`${key}#s`) && genQueue[i].key.endsWith('#p')) {
+                genQueue.splice(i, 1);
+            }
+        }
+        const attempt = async (): Promise<void> => {
+            const outcome = await fetchTierC({
+                folderId,
+                messageId: file.id,
+                duration,
+                seekTime: scrubBucketTime(duration, idx),
+                externalSignal: ctl.signal,
+                scrub: true,
+            });
+            if (outcome.kind === 'ok') {
+                storeBucket(key, idx, outcome.dataUrl);
+                persistScrubBucket(folderId, file.id, idx, outcome.dataUrl);
+            }
+            // No display writes — the loop's own requestBucket handles
+            // display when it arrives at this bucket (it'll be cached).
+            if (outcome.kind === 'defer') {
+                // Lookahead is opportunistic: never retry-loop a deferred
+                // prefetch (the loop's own fetch path owns retries).
+                return;
+            }
+        };
+        const guardedAttempt = async (): Promise<void> => {
+            try { await attempt(); } finally {
+                if (scrubAborters.get(key) === ctl) scrubAborters.delete(key);
+            }
+        };
+        enqueueGeneration(jobKey, guardedAttempt);
+    }, [key, folderId, file.id, duration]);
+
     const requestBucket = useCallback((idx: number) => {
         if (duration === undefined) return;
         const n = scrubBucketCount(duration);
@@ -1512,6 +1573,22 @@ export function useVideoScrub(
         if (!canScrub || hoverBucket === null) return;
         if (!hovering.current) return;
         requestBucket(hoverBucket);
+        // LOOKAHEAD: current bucket cached (instant display) → prefetch the
+        // next uncached bucket ahead of the loop. Scan up to LOOKAHEAD_MAX
+        // positions ahead; the per-card slot guard naturally limits to one
+        // in-flight prefetch at a time.
+        const LOOKAHEAD_MAX = 3;
+        const n = scrubBucketCount(duration);
+        if (n > 0 && scrubBuckets.get(key)?.has(hoverBucket)) {
+            let prefetched = 0;
+            for (let ahead = 1; ahead <= LOOKAHEAD_MAX && prefetched < 1; ahead++) {
+                const next = (hoverBucket + ahead) % n;
+                if (!scrubBuckets.get(key)?.has(next)) {
+                    prefetchBucket(next);
+                    prefetched++;
+                }
+            }
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [hoverBucket, canScrub]);
 
