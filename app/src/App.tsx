@@ -85,24 +85,18 @@ function AppContent() {
 
   // ── Frontend cleanup on window close ──
   // When the user closes the window (X button, Alt+F4, etc.), the
-  // beforeunload event fires. We signal the Rust backend to clean up
-  // all cache files NOW (while the process is still alive) rather than
-  // relying solely on RunEvent::Exit (which races with handle closure
-  // on Windows). The Rust RunEvent::Exit handler is still the primary
-  // cleanup path — this is a belt-and-suspenders approach.
+  // beforeunload event fires. The Rust RunEvent::Exit handler is the
+  // PRIMARY cleanup path (stream-cache wipe-on-exit by design).
+  //
+  // FIX (2026-09-11): this used to fire cmd_clean_cache — the nuclear
+  // "clear everything" command — on EVERY window close, which wiped the
+  // persistent video-thumbs cache (hover-preview frames + durations.json)
+  // against its design. cmd_clean_cache is now user-initiated only
+  // (Settings button, logout hygiene); beforeunload does nothing —
+  // RunEvent::Exit already handles the stream-cache.
   useEffect(() => {
-    const handleBeforeUnload = () => {
-      try {
-        // Fire-and-forget: invoke doesn't wait, but the IPC message
-        // reaches the Rust side before the process terminates.
-        invoke("cmd_clean_cache").catch(() => {});
-      } catch {
-        // Ignore — Rust-side RunEvent::Exit will handle it
-      }
-    };
-
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    // Intentionally empty: no cleanup on beforeunload. See the comment
+    // above — the exit handler owns shutdown cleanup.
   }, []);
 
   // Styled splash screen while verifying the session

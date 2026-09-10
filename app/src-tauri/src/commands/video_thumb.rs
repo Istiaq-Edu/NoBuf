@@ -153,7 +153,59 @@ fn video_duration_key(folder_id: Option<i64>, message_id: i32) -> String {
 }
 
 fn durations_json_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(video_thumb_dir(app)?.join("durations.json"))
+    // FIX (2026-09-11): durations are METADATA, not content — they must
+    // survive cache wipes (user "Clean Cache", logout hygiene) and the
+    // thumb-dir LRU/prune machinery. They previously lived INSIDE
+    // video-thumbs/, so every wipe destroyed days of learned durations.
+    // New home: app_data_dir/durations.json (beside settings). A legacy
+    // file inside video-thumbs/ is migrated on first access.
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e: tauri::Error| e.to_string())?;
+    let new_path = data_dir.join("durations.json");
+    let legacy = video_thumb_dir(app).ok().map(|d| d.join("durations.json"));
+    if let Some(legacy) = legacy {
+        if legacy.exists() {
+            if !new_path.exists() {
+                // One-time migration: move, don't copy — the legacy location
+                // must die so future wipes can't resurrect the split state.
+                if std::fs::rename(&legacy, &new_path).is_err() {
+                    if let Ok(bytes) = std::fs::read(&legacy) {
+                        let _ = std::fs::write(&new_path, bytes);
+                    }
+                }
+            } else if let (Ok(new_meta), Ok(old_meta)) = (new_path.metadata(), legacy.metadata()) {
+                // A legacy file NEWER than the migrated one means an old
+                // binary wrote it after the migration copied (observed
+                // live: running app.exe kept writing the legacy path while
+                // the rebuilt binary hadn't restarted yet). Merge: keep the
+                // legacy's entries where they're the only source of truth
+                // (per-key, legacy wins — it has the fresher writes).
+                let newer_legacy = old_meta.modified().map(|t| t > new_meta.modified().unwrap_or(t)).unwrap_or(false);
+                if newer_legacy {
+                    if let (Ok(new_text), Ok(old_text)) = (std::fs::read_to_string(&new_path), std::fs::read_to_string(&legacy)) {
+                        let mut merged: std::collections::HashMap<String, f64> = serde_json::from_str(&new_text).unwrap_or_default();
+                        if let Ok(old_map) = serde_json::from_str::<std::collections::HashMap<String, f64>>(&old_text) {
+                            for (k, v) in old_map {
+                                merged.insert(k, v);
+                            }
+                        }
+                        if let Ok(text) = serde_json::to_string(&merged) {
+                            let _ = std::fs::write(&new_path, text);
+                        }
+                    }
+                }
+            }
+            // Sweep the legacy file on every access until it's gone (the
+            // initial remove can fail transiently on Windows when a reader
+            // holds the handle). Harmless when already absent.
+            if new_path.exists() {
+                let _ = std::fs::remove_file(&legacy);
+            }
+        }
+    }
+    Ok(new_path)
 }
 
 /// Load durations.json into the in-memory map (once per process; missing
