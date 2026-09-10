@@ -209,8 +209,12 @@ export function FileCard({ file, onDelete: _onDelete, onDownload: _onDownload, i
                             bottom info bar carries its own gradient. */}
                     </div>
                 ) : isVideo && videoThumb.status === 'generating' ? (
-                    <div className="absolute inset-0 bg-black flex flex-col items-center justify-center p-4 gap-3">
-                        <FileTypeIcon filename={file.name} size="lg" className="opacity-30" />
+                    <div className="absolute inset-0 bg-black flex items-center justify-center p-4">
+                        {/* Loader = text only (user 2026-09-11): the old stack
+                            centered icon+text together, leaving the visible
+                            text 18px below card center (the icon above it was
+                            opacity-30, effectively invisible on black).
+                            Text alone centers exactly. */}
                         <span data-testid="thumb-loading" className="text-sm font-medium text-nobuf-subtext select-none">
                             Thumbnail<span className="animate-blink">.....</span>
                         </span>
